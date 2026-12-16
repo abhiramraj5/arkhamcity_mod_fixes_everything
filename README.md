@@ -1,0 +1,59 @@
+# Batman: Arkham City GOTY — Universal 1-Click Fix Pack
+
+**Author:** `razzprime23` ([abhiramraj5](https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything))  
+**Repository:** https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything  
+**License:** MIT (`LICENSE.txt`)  
+**Compatibility:** Steam, Epic Games Store, and GOG editions (**100% Steam Achievements safe**)
+
+A universal, hardware-aware, completely reversible **1-Click Stability, DX11 Crash-Fix, Unlocked FPS (>60–144 Hz), Stutter-Removal, and Fast-Boot Toolkit** for *Batman: Arkham City GOTY*.
+
+Built to cover **every PC hardware tier** — from official **Minimum Spec PCs (`512 MB–2 GB` VRAM / Core 2 Duo / Integrated Graphics)** up to modern **NVIDIA RTX 20/30/40/50 Series**, **AMD Radeon RX**, **Intel Arc**, and **Intel Core i5/i7/i9/Core Ultra & AMD Ryzen 5/7/9** setups.
+
+---
+
+## Folder Contents
+
+- [`arkham_city_fixes/`](./arkham_city_fixes/)
+  - `1-Click Apply Arkham City Fixes.bat` — Main interactive 1-click installer, hardware profiler, DX11 shader fix, DXVK manager, Fast-Boot & launcher builder
+  - `2-Restore Original Settings.bat` — Complete 1-click rollback of all INIs, shaders, startup movies, DXVK DLLs, launchers, and Windows mitigations
+  - `3-Apply Windows Stability Tweaks (Admin).bat` — Targeted Control Flow Guard (CFG) & Mandatory ASLR bypass + optional Windows MPO (`OverlayTestMode = 5`) fix
+  - `README_PUBLIC_GUIDE.md` — Detailed hardware tier matrix & troubleshooting guide
+  - `what really cause of this and what are fixed.txt` — Deep technical breakdown of every UE3/DX11 root cause and fix
+  - `scripts/ArkhamCityFixToolkit.ps1` & `scripts/Apply-WindowsTweaks.ps1` — Clean, human-readable PowerShell automation
+
+---
+
+## Download & Quick Start
+
+1. Download the latest release or clone this repository:
+   ```powershell
+   git clone https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything.git
+   ```
+2. Close *Batman: Arkham City GOTY* and `BmLauncher.exe`.
+3. Open `arkham_city_fixes/` and double-click **`1-Click Apply Arkham City Fixes.bat`**, then choose **`[1]`**.
+   - Automatically detects your **true 64-bit GPU VRAM**, display resolution & refresh rate (`Hz`), Intel hybrid P/E-core topology, CPU vendor, runtimes, and stock DX11 `GlobalShaderCache-PC-D3D-SM5.bin`.
+   - Choose a preset tailored to your GPU (`DX11_MaxSmooth_RTX`, `DX11_CrashProof_Smooth`, `DX11_Balanced_Tessellation`, `DX9_UltraStable_Smooth`, `Balanced4GB_DX9`, or `MinSpec_DX9`).
+   - Pick your FPS target (Monitor-Matched unlocked up to `144 FPS`, `120 FPS`, Uncapped `bSmoothFrameRate=FALSE`, or cool `60 FPS`), PhysX level, **Fast-Boot** (skips all unskippable intro logos cleanly while preserving story cutscenes), mouse smoothing removal, and read-only INI protection.
+   - Confirm **`[Y]`** when prompted to patch the buggy stock Steam SM5 DX11 lighting shader cache (`425,579` bytes -> `425,942` bytes via live `ks202005/CityLauncherX`).
+4. Run **`3-Apply Windows Stability Tweaks (Admin).bat`** for Windows 11 Exploit Protection stability (single atomic `Set-ProcessMitigation` disable of CFG & Mandatory ASLR strictly for `BatmanAC.exe` & `BmLauncher.exe`) and optional MPO fix.
+5. **AMD Radeon RX / Intel Arc / Persistent D3D11 Stutter:** Open `1-Click Apply Arkham City Fixes.bat` -> **`[5]`** to install **32-bit (`x32`) DXVK** with 32-bit LAA-safe `dxvk.conf`.
+
+To undo everything completely at any time, run **`2-Restore Original Settings.bat`**.
+
+---
+
+## Key Issues Diagnosed & Fixed
+
+1. **DX11 Crashes, Stutter & Hidden `PoolSize=512` Ceiling:** `PCEngine.ini` caps Unreal Engine 3's texture pool at `512` MB on modern multi-GB GPUs. Raised safely up to `2048` MB (preventing 32-bit LAA ~3.5 GB Virtual Address Space crashes) with `HysteresisLimit=0`, instant mip transitions (`MipFadeInSpeed0/1=0`), doubled `SizeOfPermanentObjectPool=23200000`, `16x` anisotropy, and `FXAA-HI` instead of stuttering `8x MSAA`.
+2. **Stock Steam GOTY DX11 Lighting Bug:** Steam distributes a broken `425,579`-byte `GlobalShaderCache-PC-D3D-SM5.bin`. Option `[4]` backs it up permanently and fetches the verified `425,942`-byte SM5 + `643,645`-byte SM3 fix on user confirmation.
+3. **Unlocked High-Refresh Gameplay (`>60 FPS` up to `144 Hz`):** Disables `UseVsync` stalls (`144 -> 72 -> 48 FPS` halving), prevents `MinSmoothedFrameRate` slow-motion on drops, and avoids UE3 glide/grapple physics bugs above `144 FPS`.
+4. **Actual Fast-Boot (Unskippable Intro Skip):** *Batman: Arkham City* ignores `;StartupMovies=Startup.swf` INI edits and `-nostartupmovies`. Fast-Boot cleanly renames only the 5 intro splash files inside `BmGame\Movies\` (`Startup.swf`, `StartupNV.swf`, `Startup_original.swf`, `bac_logo.usm`, `bac_logo_fra.usm` -> `*.bak`), leaving every story cutscene intact and restoring them automatically on rollback.
+5. **RTX 50 Series / AMD / Intel CPU & GPU Protections:** Prevents single-digit PhysX crashes (including Blackwell's dropped 32-bit CUDA GPU PhysX), pins hybrid Intel P-cores to avoid E-core frame-time spikes, detects legacy `AMD Dual-Core Optimizer`, and includes `BmGame.upk` mod backup protection (e.g. for *Faster Gliding*).
+
+---
+
+## Credits & Third-Party Notices
+
+- **Toolkit Author:** `razzprime23` ([abhiramraj5/arkhamcity_mod_fixes_everything](https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything))
+- **DX11 GlobalShaderCache Fix:** [ks202005/CityLauncherX](https://github.com/ks202005/CityLauncherX) (originally `neatodev/CityLauncher`) — fetched directly from GitHub only if approved by the user
+- **DXVK Wrapper (Optional):** [doitsujin/dxvk](https://github.com/doitsujin/dxvk) — official 32-bit (`x32`) binaries fetched from GitHub Releases only if selected by the user

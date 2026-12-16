@@ -1,0 +1,16 @@
+# Personal & machine-specific generated files (never commit to GitHub)
+**/backups/
+**/launchers/
+**/DIAGNOSTIC_REPORT.txt
+**/.tmp_download/
+**/.tmp_dxvk/
+*.bak
+*.log
+*.tmp
+
+# Local Nexus Mods upload staging folder (contains duplicate pack/zip)
+nexus_mod_to_Publish/
+*.zip
+*.rar
+*.7z
+*.mp4

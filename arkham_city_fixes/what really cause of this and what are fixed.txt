@@ -1,0 +1,163 @@
+================================================================================
+BATMAN: ARKHAM CITY GOTY - WHAT REALLY CAUSES THE ISSUES & WHAT IS FIXED
+================================================================================
+Author: razzprime23 (GitHub: abhiramraj5)
+Repo  : https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything
+Pack  : arkham_city_fixes (Universal 1-Click Fix Pack)
+
+--------------------------------------------------------------------------------
+PART 1: WHY THERE WERE TWO DESKTOP ICONS (.URL vs .LNK) & NO SECOND .EXE
+--------------------------------------------------------------------------------
+1. "Batman Arkham City GOTY.url" (Original Steam Shortcut)
+   - Created by Steam. It points to: steam://rungameid/200260
+   - Clicking it asks Steam to launch BmLauncher.exe (the 2011 settings menu),
+     which then launches Binaries\Win32\BatmanAC.exe.
+   - Because BmLauncher.exe runs first, it can overwrite BmEngine.ini changes
+     (resetting PoolSize back to 512) and does not pin Intel hybrid CPUs
+     (P-cores vs E-cores).
+
+2. Optional "Batman Arkham City (Optimized).lnk" (NOT a new .exe!)
+   - This does NOT create a second BatmanAC.exe!
+   - It is an optional Windows shortcut (off by default so your Desktop stays
+     clean with only Steam's icon) that runs launchers\Launch-ArkhamCity-Optimized.ps1:
+       a) Launches the EXACT SAME original Binaries\Win32\BatmanAC.exe with
+          "-nolauncher" (skips BmLauncher.exe while keeping Steam Achievements
+          & Cloud Saves active via Win32\steam_appid.txt = 200260).
+       b) Sets Windows ProcessorAffinity on that running BatmanAC.exe process
+          so Intel Hybrid CPUs run strictly on Performance Cores (P-cores)
+          instead of Efficiency Cores (E-cores).
+
+3. Why we do NOT overwrite or replace BatmanAC.exe directly:
+   - BatmanAC.exe is tied to Steamworks DRM, achievements, and file integrity.
+   - Modifying BatmanAC.exe directly breaks Steam verification and can trigger
+     antivirus false positives.
+   - All config, shader, runtime, and Windows fixes apply cleanly to the
+     original BatmanAC.exe even when launched directly from Steam.
+
+--------------------------------------------------------------------------------
+PART 2: WHAT REALLY INTERNALLY CAUSES THE CRASHES, STUTTERS, & BUGS
+--------------------------------------------------------------------------------
+1. 32-Bit Virtual Address Space (VAS) Ceiling (~3.5 GB) -> DX11 Crashes
+   - Even on 16 GB / 32 GB RAM and 6 GB / 12 GB+ GPU VRAM systems, BatmanAC.exe
+     is a 32-bit x86 application (Machine=0x014C) with Large Address Aware
+     (LAA=True), meaning its total process virtual address space can NEVER exceed
+     4 GB (practically ~3.2-3.5 GB before fragmentation).
+   - Under DirectX 11 (AllowD3D11=True), turning on High/Extreme Tessellation,
+     4x/8x MSAA, 4096 Shadow Maps, or setting PoolSize >= 4096 causes 32-bit
+     memory + GPU driver resource tracking to overflow ~3.5 GB, triggering
+     "Fatal error!", "Rendering thread exception", or random CTDs.
+
+2. Stock Steam GOTY Broken DX11 Shader Cache (GlobalShaderCache-PC-D3D-SM5.bin)
+   - Steam GOTY ships with GlobalShaderCache-PC-D3D-SM5.bin (425,579 bytes),
+     which causes blown-out DX11 bloom/floodlight glare and lighting/shadow
+     glitches in DX11 mode.
+   - Replacing it with the patched 425,942-byte SM5 cache (and matching
+     643,645-byte SM3 cache) fixes those DX11 lighting artifacts cleanly.
+
+3. Hidden INI Override Hierarchy -> PoolSize=512 + Slow Mip Pop-In
+   - DefaultEngine.ini sets PoolSize=1024, BUT BmGame\Config\PC\PCEngine.ini
+     explicitly overrides it back down to PoolSize=512!
+   - Combined with HysteresisLimit=15, SizeOfPermanentObjectPool=11600000, and
+     slow MipFadeInSpeed0/1 delays (0.3-2.0s), textures constantly evict,
+     blur, and visibly "pop in" or change resolution during camera pans and
+     gliding (even worse in DX11 because 8x MSAA + tessellation compete for
+     the same 32-bit VAS).
+
+4. Native DirectX 11 Draw-Call Stutter & 8x MSAA Overload
+   - Rocksteady added DX11 (Tessellation, HBAO, MVSS) late on top of a DX9
+     Unreal Engine 3 core. Combining 8x MSAA + Tessellation + VSync in DX11
+     heavily tanks 1% low minimum FPS (e.g. dropping down to ~24-28 FPS vs
+     ~43+ FPS in DX9 on the same modern hardware) and introduces severe
+     stuttering and stalls.
+   - Using FXAA-HI instead of 4x/8x MSAA, Balanced/Normal Tessellation (or Off
+     on crash-prone rigs), and optional DXVK (x32) fixes both 1% lows and
+     CPU draw-call bottlenecks.
+
+5. High-Refresh (120/144/240 Hz) VSync Tearing/Judder & Slow-Motion Bug
+   - Default BmEngine.ini enables UseVsync=True while capping
+     MaxSmoothedFrameRate=62. On 120-144+ Hz displays, VSync drops sharply in
+     steps (144 -> 72 -> 48 -> 36) and tears/stutters whenever FPS fluctuates.
+   - On low-end PCs, default MinSmoothedFrameRate=22 triggers slow-motion when
+     FPS dips below 22 (because UE3 scales down simulation DeltaTime).
+   - On ultra-high-end PCs (RTX 40/50 series), completely uncapped 250-500+
+     FPS breaks UE3 cape physics, grappling, and collision math.
+
+6. Legacy NVIDIA PhysX / APEX Crashes (Catwoman, Debris, RTX 50-Series)
+   - Hardware PhysX (PhysXLevel=1 or 2) relies on legacy 2011 32-bit APEX/PhysX
+     DLLs that crash frequently on modern drivers or when paired with overlays
+     (NVIDIA Alt+Z, Steam Overlay, RTSS).
+   - NVIDIA RTX 50-series (Blackwell) removed 32-bit CUDA GPU PhysX, causing
+     single-digit CPU fallback FPS or crashes if PhysX is enabled.
+   - AMD Radeon and Intel Arc GPUs also suffer severe CPU PhysX drops/crashes.
+
+7. Windows 11 Exploit Protection (CFG / Mandatory ASLR) & Fullscreen Bugs
+   - Windows 11 enables Control Flow Guard (CFG) and memory protections that
+     add overhead or trigger crashes in 2011 32-bit binaries like BatmanAC.exe.
+   - Windows 11 Fullscreen Optimizations and Multiplane Overlay (MPO) can cause
+     Alt+Tab freezes, stuttering, or display blackouts on hybrid laptops.
+
+8. Hybrid CPUs (Intel Hybrid P+E) & Legacy AMD Software Conflicts
+   - Windows can schedule UE3 threads onto slower E-cores, causing hitches.
+   - Legacy "AMD Dual-Core Optimizer" disrupts thread scheduling on Ryzen CPUs.
+
+9. Input, Launcher, & Mod Conflicts
+   - BmInput.ini enables bEnableMouseSmoothing=true by default (sluggish aim).
+   - UserInput.ini omits Catwoman's Quickfire Disarm (CI_QuickWhip) keyboard
+     bind once Quickfire Caltrops is unlocked.
+   - Stock BmLauncher.exe requires .NET 3.5 and resets custom INI tweaks.
+   - Controller/USB HID polling or Steam Input can cause periodic stutters.
+   - Raw BmGame.upk mod installers overwrite existing modded BmGame.upk files
+     without backing them up.
+
+10. Why NVIDIA DLSS Does NOT Work in Arkham City DX11
+   - Official NVIDIA DLSS (nvngx_dlss.dll) is 64-bit ONLY and requires engine
+     motion vectors + depth jitter. BatmanAC.exe is 32-bit without motion
+     vectors. On 6 GB+ GPUs it uses <2.5 GB VRAM at 1080p Max anyway; on
+     <1.5 GB min-spec GPUs, ScreenPercentage=75% in DX9 scales safely.
+
+--------------------------------------------------------------------------------
+PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
+--------------------------------------------------------------------------------
+- Section-Safe INI Engine (preserves BmEngine.ini UTF-8 & UserEngine.ini
+  UTF-16 LE BOM cleanly):
+    * PoolSize = 2048 MB (safe for 32-bit LAA; 1024-1536 on 3-4GB; 512 on <1.5GB)
+    * MemoryMargin = 32 | HysteresisLimit = 0 | SizeOfPermanentObjectPool = 23200000
+    * MipFadeInSpeed0/1 = 0 | MipFadeOutSpeed0/1 = 0 (stops blurry texture pop-in)
+    * bAllowMultiThreadedShaderCompile = True (on >= 4 thread CPUs)
+    * MaxAnisotropy = 16 | FXAA-HI instead of crash-prone 4x/8x MSAA
+    * DX11_MaxSmooth_RTX: DetailMode=2, Balanced Tessellation (512), Very High
+      MVSS, HBAO, 2048 Shadows (Max smooth visuals without 32-bit OOM crashes)
+    * DX11_CrashProof_Smooth: Tessellation Off + DX11 HBAO/MVSS
+    * DX9_UltraStable_Smooth / Balanced4GB_DX9 / MinSpec_DX9 (lowest graphics
+      with DetailMode=0, Fog/AO/Bloom/DoF/Shadows stripped + ScreenPercentage=75%)
+    * Unlocked FPS >60 Hz: UseVsync=False, MinSmoothedFrameRate=0 (no slow-mo),
+      MaxSmoothedFrameRate = Monitor Hz + 2 up to 144 FPS (physics-safe) or
+      bSmoothFrameRate=FALSE (uncapped) or 60 FPS (cool laptop / Alt+Z)
+    * PhysXLevel = 0 (crash-proof default; forced 0 on RTX 50 / AMD / Intel)
+    * Fast-Boot: Comments ;StartupMovies=Startup.swf in BmEngine.ini AND
+      safely renames unskippable intro logos in BmGame\Movies\
+      (Startup.swf, StartupNV.swf, Startup_original.swf, bac_logo.usm,
+      bac_logo_fra.usm -> *.bak) while keeping all story cutscenes intact
+    * Read-Only lock on BmEngine.ini & UserEngine.ini so BmLauncher won't wipe it
+- Input & QoL:
+    * bEnableMouseSmoothing=false in BmInput.ini
+    * Optional [7] Catwoman Quickfire Disarm (CI_QuickWhip) UserInput.ini fix
+- DX11 Shader Fix [4]:
+    * Backs up original 425,579-byte SM5 & SM3 caches, installs verified
+      425,942-byte SM5 & SM3 shader caches (fixes DX11 lighting/bloom glitches)
+- Optional DXVK Wrapper [5]:
+    * Installs official 32-bit (x32) DXVK DLLs (d3d11.dll + dxgi.dll for DX11,
+      or d3d9.dll for DX9) + 32-bit-safe dxvk.conf (dxgi.maxDeviceMemory=2048)
+      to cure AMD / Intel Arc / native D3D11 draw-call stutter
+- Windows Stability & Hybrid CPU:
+    * Script #3 (Admin): Disables CFG & Mandatory ASLR strictly for BatmanAC.exe
+      and BmLauncher.exe + optional Windows MPO disable (OverlayTestMode=5)
+    * Per-user AppCompatFlags: DISABLEDXMAXIMIZEDWINDOWEDMODE on BatmanAC.exe
+    * P-Core Affinity launcher (Launch-ArkhamCity-Optimized.ps1) pinning
+      BatmanAC.exe -nolauncher to Performance cores only
+- Backups & Mod Safety:
+    * Permanent backups of all 5 INIs, SaveData, shaders, and BmGame.upk
+      (pre_toolkit.bak) before any modification; 1-click full restore via script #2.
+    * Option [9] cleans personal backups, launchers, and diagnostic reports
+      before zipping for Nexus Mods or GitHub upload.
+================================================================================

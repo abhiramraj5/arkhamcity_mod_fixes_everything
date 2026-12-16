@@ -1,0 +1,88 @@
+# Batman: Arkham City GOTY — Universal 1-Click Fix Pack
+
+**Author:** `razzprime23` ([GitHub](https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything))  
+**Source Repo:** https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything
+
+A safe, reversible, hardware-aware stability, DX11 crash-fix, unlocked-FPS, and stutter-removal toolkit for **Batman: Arkham City GOTY** (Steam, Epic Games, and GOG).
+
+Engineered for **all PC specs** — from official **Minimum Spec PCs (512 MB VRAM / Core 2 Duo / integrated UHD & Vega)** to **GTX / RTX 20–50 Series**, **AMD Radeon RX**, **Intel Arc**, and **Intel Core i5/i7/i9/Core Ultra & AMD Ryzen 5/7/9** — with permanent backups, **100% Steam Achievements safety**, and zero forced binary tampering.
+
+---
+
+## Quick Start (1-Click)
+
+1. Close *Batman: Arkham City GOTY* (and `BmLauncher.exe`).
+2. Double-click **`1-Click Apply Arkham City Fixes.bat`** and choose **`[1]`**.
+   - Auto-detects your **true 64-bit GPU VRAM**, **display resolution & refresh rate (Hz)**, **Intel hybrid P-cores/E-cores**, **AMD Ryzen / legacy Dual-Core Optimizer**, **PhysX / DirectX / .NET 3.5 runtimes**, **DX11 `GlobalShaderCache-PC-D3D-SM5.bin` bug**, **DXVK**, and existing **`BmGame.upk` mods**.
+   - Lets you choose **Monitor-Matched Unlocked FPS (>60 FPS up to 144 FPS physics-safe)**, **120 FPS**, **Fully Uncapped (`bSmoothFrameRate=FALSE`)**, or **60 FPS Cool Laptop**.
+   - Saves permanent backups to `backups\` and `Documents\WB Games\Batman Arkham City GOTY\BmGame\Config\_arkham_city_fixes_backups\`.
+   - Generates `-nolauncher` launchers (`launchers\` + Desktop shortcut) that pin Intel hybrid CPUs to **Performance cores** automatically.
+3. Recommended for DX11 stability:
+   - Choose **`[4]`** (or confirm during setup) to install the verified **DX11 Lighting Shader Fix** (`GlobalShaderCache-PC-D3D-SM5.bin`, `425,942` bytes, with backup).
+   - Run **`3-Apply Windows Stability Tweaks (Admin).bat`** to disable **Control Flow Guard (CFG)** and **Mandatory ASLR** strictly for `BatmanAC.exe` and `BmLauncher.exe` (and optionally disable Windows **MPO** `OverlayTestMode = 5`).
+   - On **AMD Radeon RX / Intel Arc** (or if native D3D11 still stutters), use **`[5]`** to install **DXVK (`x32`)** with 32-bit-safe `dxvk.conf`.
+
+To undo everything completely at any time, double-click **`2-Restore Original Settings.bat`**.
+
+---
+
+## Official PC Specs vs. Universal Hardware Tiers
+
+*Official Steam PC Specs: Minimum: Core 2 Duo 2.4 GHz / Athlon X2 4800+, 2 GB RAM, GeForce 8800 GT / HD 3850 (512 MB VRAM, DX9). Recommended: Dual-Core 2.5 GHz+, 4 GB RAM, GTX 460 / HD 6850 (768 MB+ VRAM, DX11).*
+
+| Preset Name | Target Hardware | API | Key Optimizations |
+| :--- | :--- | :--- | :--- |
+| **`DX11_MaxSmooth_RTX`** | **RTX 20/30/40/50** (6 GB+ VRAM) | DX11 | **All-Max Graphics + Smooth**: `DetailMode=2`, Balanced Tessellation (`512`), Very High MVSS, HBAO, `2048` shadows, `FXAA-HI`, `16x AF`, `PoolSize=2048`, **Unlocked FPS** (`<=144 Hz`), `PhysX=Off`. |
+| **`DX11_CrashProof_Smooth`** | **AMD RX**, **Intel Arc**, **4.5 GB+ DX11** | DX11 | DX11 ON + HBAO/MVSS, **Tessellation Off** (stops #1 DX11 crash), `FXAA-HI`, `PoolSize=2048`, `16x AF`, **Unlocked FPS** (`<=144 Hz`), `PhysX=Off`. |
+| **`DX11_Balanced_Tessellation`** | 6 GB+ GPUs wanting light tessellation | DX11 | Normal Tessellation (`2048`), `2048` shadows, `PoolSize=2048`, Unlocked FPS. |
+| **`DX9_UltraStable_Smooth`** | Any GPU prioritizing **zero DX11 crashes** | DX9 | `AllowD3D11=False`, `2048` shadows, `16x AF`, `PoolSize=2048`, Unlocked FPS. |
+| **`Balanced4GB_DX9`** | 3–4 GB GPUs (`GTX 780 / 1050 Ti / 1650 / RX 570`) | DX9 | `PoolSize=1024–1536`, `1024` shadows, `8x AF`, smooth pacing. |
+| **`MinSpec_DX9`** | **Lowest-End / Official Min-Spec / iGPUs** (`0.5–2 GB VRAM`, `Intel UHD`, `Vega`) | DX9 | `DetailMode=0`, Low/Off shadows, Fog/AO/Bloom/DoF Off, `ScreenPercentage=75%` (`<1.5 GB`), `MinSmoothedFrameRate=0` (no slow-mo). |
+
+---
+
+## GPU & CPU Specific Notes (Public Hardware Matrix)
+
+* **NVIDIA RTX 50 Series (`5060–5090`):** Blackwell dropped 32-bit CUDA GPU PhysX acceleration; keep **`PhysXLevel=0` (Off)** to avoid single-digit CPU PhysX drops/crashes, and cap max FPS `<= 144 FPS`.
+* **NVIDIA RTX 30 / 40 Series & Hybrid Optimus Laptops:** Keep `PoolSize <= 2048` (32-bit LAA safety), avoid `Automatic Display Switching` if `LiveKernelEvent 1b8` black screens appear, and avoid stacking Steam Overlay + NVIDIA `Alt+Z` + RTSS.
+* **AMD Radeon (`RX 500–9070`) & Ryzen (`5 / 7 / 9`):** `PhysXLevel` is forced to `0`. If native D3D11 draw calls stutter on AMD, use option **`[5]` (DXVK `x32 d3d11.dll` + `dxgi.dll`)** or **`DX9_UltraStable_Smooth`**. Also uninstall legacy `AMD Dual-Core Optimizer` if present on Windows.
+* **Intel Arc (`A380–B580`) & Intel Hybrid (`i5 / i7 / i9 / Core Ultra`):** Launch via `launchers\` or Desktop shortcut so `BatmanAC.exe` stays pinned to **Performance cores**; Arc GPUs pair best with **`DX11_CrashProof_Smooth` + Option `[5]` DXVK (`x32`)**.
+
+---
+
+## Root Causes & Fixes Solved
+
+1. **Steam GOTY DX11 Shader Bug (`GlobalShaderCache-PC-D3D-SM5.bin`):** Steam ships a `425,579`-byte SM5 shader cache causing broken DX11 lighting/shadows; Option `[4]` installs the verified `425,942`-byte cache safely with backup.
+2. **Hidden `PoolSize=512` Stutter & Pop-In Trap:** `PCEngine.ini` resets `PoolSize` down to `512` MB. This pack raises `PoolSize=2048` (capped at `2048` so the 32-bit LAA binary never overflows ~3.5 GB VAS), sets `HysteresisLimit=0`, zeroes `MipFadeInSpeed0/1` & `MipFadeOutSpeed0/1` (eliminates blurry texture pop-in), doubles `SizeOfPermanentObjectPool=23200000`, and sets `MaxAnisotropy=16`.
+3. **Unlocked `>60 FPS` Without Breaking Physics:** Disables `UseVsync=False` (eliminates `144->72->48` drops) and configures `MaxSmoothedFrameRate` dynamically up to `144 FPS` (physics-safe ceiling) or fully uncapped (`bSmoothFrameRate=FALSE`).
+4. **Mouse Smoothing & Catwoman Quickfire Disarm:** Disables `bEnableMouseSmoothing=false` in `BmInput.ini` and provides Option **`[7]`** to restore Catwoman's missing keyboard `CI_QuickWhip` bind in `UserInput.ini`.
+5. **Fast-Boot & Launcher Bypass:** Renames ONLY the unskippable startup splash files inside `BmGame\Movies\` (`Startup.swf`, `StartupNV.swf`, `Startup_original.swf`, `bac_logo.usm`, `bac_logo_fra.usm`) to `*.bak` (leaving every story cutscene untouched, and 100% restored by `2-Restore Original Settings.bat`), comments out `;StartupMovies=Startup.swf` in `BmEngine.ini`, and launches `BatmanAC.exe -nolauncher` directly.
+6. **Faster Gliding (`BmGame.upk`) Mod Guard:** Option **`[6]`** detects if `BmGame.upk` is already modded, backs it up permanently to `backups\BmGame.upk.pre_toolkit.bak`, and lets you safely install *Faster Gliding* or revert to vanilla (`BmGame.upk.bak`).
+
+---
+
+## Why Official NVIDIA DLSS Is Not Used in Arkham City DX11
+
+* `BatmanAC.exe` is a **32-bit (`x86`)** Unreal Engine 3 application from 2011 without motion-vector/depth export, and NVIDIA's official `nvngx_dlss.dll` SDK is **64-bit only**.
+* More importantly, on modern **6 GB+ GPUs**, *Arkham City* uses only ~1.2–2.2 GB VRAM at 1080p Max; crashes come from the **32-bit process Virtual Address Space (~3.5 GB limit)**, **4x/8x MSAA / Extreme Tessellation**, and **legacy PhysX**, not GPU/VRAM shortage.
+* For **lowest-end PCs (`<1.5 GB` VRAM / iGPUs)** that actually need pixel savings, **`MinSpec_DX9`** safely applies **`ScreenPercentage=75.000000`** in DX9 mode (so HUD/UI stays sharp while 3D rendering drops to 75%).
+
+---
+
+## Credits & Attribution
+
+* **Author / Concept / Testing:** `razzprime23` ([abhiramraj5/arkhamcity_mod_fixes_everything](https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything))
+* **DX11 Shader Cache Fix (`GlobalShaderCache-PC-D3D-SM5.bin`):** `ks202005/CityLauncherX` (originally `neatodev/CityLauncher`, fetched directly from GitHub only when selected by the user)
+* **Optional Vulkan Translation Layer (`DXVK`):** `doitsujin/dxvk` (fetched directly from official GitHub only when selected by the user)
+
+---
+
+## Sharing This Fix Pack Publicly
+
+Before zipping `arkham_city_fixes\` for others, run `1-Click Apply Arkham City Fixes.bat` and choose **`[9] Clean Personal Backups/Reports Before Sharing Publicly`** so only clean universal files remain:
+* `1-Click Apply Arkham City Fixes.bat`
+* `2-Restore Original Settings.bat`
+* `3-Apply Windows Stability Tweaks (Admin).bat`
+* `scripts\ArkhamCityFixToolkit.ps1`
+* `scripts\Apply-WindowsTweaks.ps1`
+* `README_PUBLIC_GUIDE.md`
