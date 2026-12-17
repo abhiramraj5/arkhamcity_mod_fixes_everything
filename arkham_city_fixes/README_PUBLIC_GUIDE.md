@@ -13,13 +13,13 @@ Engineered for **all PC specs** — from official **Minimum Spec PCs (512 MB VRA
 
 1. Close *Batman: Arkham City GOTY* (and `BmLauncher.exe`).
 2. Double-click **`1-Click Apply Arkham City Fixes.bat`** and choose **`[1]`**.
-   - Auto-detects your **true 64-bit GPU VRAM**, **display resolution & refresh rate (Hz)**, **Intel hybrid P-cores/E-cores**, **conflicting virtual gamepads (`vJoy` / `ViGEm`)**, **AMD Ryzen / legacy Dual-Core Optimizer**, **PhysX / DirectX / .NET 3.5 runtimes**, **DX11 `GlobalShaderCache-PC-D3D-SM5.bin` bug**, **DXVK**, and existing **`BmGame.upk` mods**.
+   - Auto-detects your **true 64-bit GPU VRAM**, **display resolution & refresh rate (Hz)**, **Intel hybrid P-cores/E-cores**, **conflicting virtual gamepads (`vJoy` / `ViGEm`)**, **Windows 10/11 long-session stability (`TdrDelay`, `GameDVR`, active overlays/Nahimic hooks, Pagefile)**, **existing mods (`ReShade` / `Special K` / `ASI` / Overhauls / `BmGame.upk`)**, **AMD Ryzen / legacy Dual-Core Optimizer**, **PhysX / DirectX / .NET 3.5 runtimes**, and **DX11 `GlobalShaderCache-PC-D3D-SM5.bin` bug**.
    - Lets you choose **Monitor-Matched Physics-Safe (<= 144 Hz)**, **90 FPS Zero-Glitch Sweet-Spot**, **120 FPS Smooth**, **60 FPS Cool Laptop**, or **Uncapped** (with external driver-cap warning against >144 FPS cape/grapple bugs).
    - Saves permanent backups + rolling **Steam Cloud (`userdata\...\200260\remote`) & `Documents\SaveData`** snapshots to `backups\` and `Documents\WB Games\Batman Arkham City GOTY\BmGame\Config\_arkham_city_fixes_backups\`.
    - Applies **direct `BatmanAC.exe` + Hybrid P-Core Affinity directly to your original Steam Desktop shortcut / Play button** (`localconfig.vdf` `%command%`) — **zero second `.exe`**, **zero duplicate Desktop icon**, and **100% Steam Achievements & Overlay safe** (`BmLauncher.exe` stays untouched under Menu `[8]`).
 3. Recommended for DX11 stability:
    - Choose **`[4]`** (or confirm during setup) to install the verified **DX11 Lighting Shader Fix** (`GlobalShaderCache-PC-D3D-SM5.bin`, `425,942` bytes, with backup).
-   - Run **`3-Apply Windows Stability Tweaks (Admin).bat`** to disable **Control Flow Guard (CFG)** and **Mandatory ASLR** strictly for `BatmanAC.exe` and `BmLauncher.exe` (and optionally disable Windows **MPO** `OverlayTestMode = 5`).
+   - Run **`3-Apply Windows Stability Tweaks (Admin).bat`** for **Windows 10 & Windows 11** stability: atomic **Control Flow Guard (CFG)** + **Mandatory ASLR** Off strictly for `BatmanAC.exe` & `BmLauncher.exe`, plus optional **Windows MPO (`OverlayTestMode = 5`)**, **10s GPU TDR timeout (`TdrDelay=10`)**, **Xbox Game Bar / `GameDVR` Off**, **Defender asset-scan exclusion**, and **Nahimic audio-hook pause**.
    - On **AMD Radeon RX / Intel Arc** (or if native D3D11 still stutters), use **`[5]`** to install **DXVK (`x32`)** with 32-bit-safe `dxvk.conf`.
 
 To undo everything completely at any time, double-click **`2-Restore Original Settings.bat`**.
@@ -66,6 +66,15 @@ To undo everything completely at any time, double-click **`2-Restore Original Se
 * `BatmanAC.exe` is a **32-bit (`x86`)** Unreal Engine 3 application from 2011 without motion-vector/depth export, and NVIDIA's official `nvngx_dlss.dll` SDK is **64-bit only**.
 * More importantly, on modern **6 GB+ GPUs**, *Arkham City* uses only ~1.2–2.2 GB VRAM at 1080p Max; crashes come from the **32-bit process Virtual Address Space (~3.5 GB limit)**, **4x/8x MSAA / Extreme Tessellation**, and **legacy PhysX**, not GPU/VRAM shortage.
 * For **lowest-end PCs (`<1.5 GB` VRAM / iGPUs)** that actually need pixel savings, **`MinSpec_DX9`** safely applies **`ScreenPercentage=75.000000`** in DX9 mode (so HUD/UI stays sharp while 3D rendering drops to 75%).
+
+---
+
+## Mod Compatibility (Works Cleanly Alongside Non-Overhaul Mods)
+
+* **Custom Skins, `BmGame.upk` Edits (e.g., *Faster Gliding*), ASI Loaders (`dinput8.dll` / `version.dll`):** Supported out of the box. Your existing modded `BmGame.upk` is backed up permanently (`backups\BmGame.upk.pre_toolkit.bak`) and never overwritten automatically, and our INI updater only touches targeted keys while keeping mod package entries intact.
+* **ReShade & Special K:** `Get-ArkhamInstallAudit` inspects `Binaries\Win32\` DLL signatures (`dxgi.dll`, `d3d11.dll`, `d3d9.dll`). Installing DXVK backs up third-party DLLs (`*.pre_dxvk.bak`), and uninstalling DXVK **never deletes ReShade or Special K**.
+* **Texmod / uMod:** Choose a **DX9 preset (`DX9_UltraStable_Smooth`)** — Texmod cannot inject into DirectX 11.
+* **Overhaul Mods (*Community Patch* / *Redux* / Custom `DLC\` / `Console.txt` / `CityLauncher`):** Detected automatically. Custom overhaul UPK/DLC/script files stay completely untouched, and locking `BmEngine.ini` Read-Only defaults to **`N`** so overhaul scripts stay unrestricted.
 
 ---
 

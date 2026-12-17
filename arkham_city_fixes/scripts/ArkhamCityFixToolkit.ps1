@@ -245,31 +245,81 @@ function Get-HardwareProfile {
     $dotNet35 = $false
     try { $dotNet35 = ((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v3.5" -ErrorAction SilentlyContinue).Install -eq 1) } catch {}
 
+    $osCaption = 'Windows'
+    try { $osCaption = [string](Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1).Caption } catch {}
+
+    $tdrDelaySec = 2
+    try {
+        $tdrVal = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+        if ($null -ne $tdrVal) { $tdrDelaySec = [int]$tdrVal }
+    } catch {}
+
+    $gameDvrEnabled = $false
+    try {
+        $g1 = (Get-ItemProperty "HKCU:\System\GameConfigStore" -Name GameDVR_Enabled -ErrorAction SilentlyContinue).GameDVR_Enabled
+        $g2 = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR" -Name AppCaptureEnabled -ErrorAction SilentlyContinue).AppCaptureEnabled
+        if ($g1 -eq 1 -or $g2 -eq 1) { $gameDvrEnabled = $true }
+    } catch {}
+
+    $pageFileMB = 0
+    try {
+        $pf = Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue | Measure-Object -Property AllocatedBaseSize -Sum
+        if ($pf -and $pf.Sum) { $pageFileMB = [int]$pf.Sum }
+    } catch {}
+
+    $activeOverlays = New-Object System.Collections.Generic.List[string]
+    $audioHooks = New-Object System.Collections.Generic.List[string]
+    try {
+        $procNames = @(Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique)
+        if ($procNames -match '^NVIDIA Overlay$' -or ($procNames -match '^nvsphelper64$' -and $procNames -match '^nvcontainer$')) { $activeOverlays.Add('NVIDIA Overlay (Alt+Z)') }
+        if ($procNames -match 'RadeonSoftware|AMDRSServ') { $activeOverlays.Add('AMD Software Overlay') }
+        if ($procNames -match '^RTSS') { $activeOverlays.Add('RTSS / RivaTuner') }
+        if ($procNames -match 'MSIAfterburner') { $activeOverlays.Add('MSI Afterburner') }
+        if ($procNames -match '^Discord') { $activeOverlays.Add('Discord') }
+        if ($procNames -match '^Overwolf') { $activeOverlays.Add('Overwolf') }
+        if ($procNames -match '^RazerCortex') { $activeOverlays.Add('Razer Cortex') }
+        if ($procNames -match '^obs64$|^obs32$') { $activeOverlays.Add('OBS Studio') }
+        if ($procNames -match '^wallpaper(32|64)$') { $activeOverlays.Add('Wallpaper Engine') }
+        foreach ($ap in @($procNames | Where-Object { $_ -match 'Nahimic|A-Volute|SonicStudio' })) {
+            $audioHooks.Add("$ap (Process)")
+        }
+        $runningSvc = Get-Service -ErrorAction SilentlyContinue | Where-Object {
+            $_.Status -eq 'Running' -and ($_.Name -match 'Nahimic|SSAudio|Sonic|AVolute' -or $_.DisplayName -match 'Nahimic|A-Volute|Sonic Studio')
+        }
+        foreach ($sv in $runningSvc) { $audioHooks.Add("$($sv.Name) (Service)") }
+    } catch {}
+
     return [PSCustomObject]@{
-        CpuName         = [string]$cpu.Name
-        CpuCores        = [int]$cpu.NumberOfCores
-        CpuThreads      = [int]$cpu.NumberOfLogicalProcessors
-        IsHybridCpu     = $isHybridCpu
-        PCoreMask       = $pCoreMask
-        IsAmdCpu        = ([string]$cpu.Name -match 'AMD|Ryzen|Athlon')
-        AmdDualCoreOpt  = $amdDualCoreOpt
-        RamGB           = $ramGB
-        PrimaryGpu      = $primaryGpu
-        AllGpus         = $gpus
-        IsHybridLaptop  = $isHybridLaptop
-        ScreenWidth     = $screen.Width
-        ScreenHeight    = $screen.Height
-        ScreenHz        = $screen.Hz
-        MpoDisabled     = ($mpoVal -eq 5)
-        CfgExeState     = $cfgExe
-        AslrExeState    = $aslrExe
-        CfgLauncherState= $cfgLauncher
-        VirtualGamepads = @($virtualPads | Select-Object -Unique)
-        HidPadCount     = $hidPadCount
-        PhysXVersion    = $physxVer
-        DxJune2010Ready = $dxJune2010
-        VcX86Ready      = $vcX86Ready
-        DotNet35Ready   = $dotNet35
+        OsCaption           = $osCaption
+        CpuName             = [string]$cpu.Name
+        CpuCores            = [int]$cpu.NumberOfCores
+        CpuThreads          = [int]$cpu.NumberOfLogicalProcessors
+        IsHybridCpu         = $isHybridCpu
+        PCoreMask           = $pCoreMask
+        IsAmdCpu            = ([string]$cpu.Name -match 'AMD|Ryzen|Athlon')
+        AmdDualCoreOpt      = $amdDualCoreOpt
+        RamGB               = $ramGB
+        PageFileMB          = $pageFileMB
+        PrimaryGpu          = $primaryGpu
+        AllGpus             = $gpus
+        IsHybridLaptop      = $isHybridLaptop
+        ScreenWidth         = $screen.Width
+        ScreenHeight        = $screen.Height
+        ScreenHz            = $screen.Hz
+        MpoDisabled         = ($mpoVal -eq 5)
+        TdrDelaySec         = $tdrDelaySec
+        GameDvrEnabled      = $gameDvrEnabled
+        CfgExeState         = $cfgExe
+        AslrExeState        = $aslrExe
+        CfgLauncherState    = $cfgLauncher
+        VirtualGamepads     = @($virtualPads | Select-Object -Unique)
+        HidPadCount         = $hidPadCount
+        ActiveOverlays      = @($activeOverlays | Select-Object -Unique)
+        AudioInjectorHooks  = @($audioHooks | Select-Object -Unique)
+        PhysXVersion        = $physxVer
+        DxJune2010Ready     = $dxJune2010
+        VcX86Ready          = $vcX86Ready
+        DotNet35Ready       = $dotNet35
     }
 }
 
@@ -368,12 +418,13 @@ function Select-ArkhamInstallPathInteractive {
 
 function Get-SteamLaunchOptionStatus {
     $result = [PSCustomObject]@{
-        Found         = $false
-        SteamRunning  = ($null -ne (Get-Process steam -ErrorAction SilentlyContinue))
-        SteamExe      = ''
-        SteamPath     = ''
-        LaunchOptions = ''
-        VdfPaths      = @()
+        Found                = $false
+        SteamRunning         = ($null -ne (Get-Process steam -ErrorAction SilentlyContinue))
+        SteamExe             = ''
+        SteamPath            = ''
+        LaunchOptions        = ''
+        SteamOverlayDisabled = $false
+        VdfPaths             = @()
     }
     try {
         $steamReg = Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue
@@ -386,6 +437,8 @@ function Get-SteamLaunchOptionStatus {
         if (-not (Test-Path $userdata)) { return $result }
         foreach ($vdf in (Get-ChildItem $userdata -Filter 'localconfig.vdf' -Recurse -ErrorAction SilentlyContinue)) {
             $raw = Get-Content $vdf.FullName -Raw -ErrorAction SilentlyContinue
+            if (-not $raw) { continue }
+            $globalOff = ($raw -match '"EnableGameOverlay"\s+"0"')
             $m = [regex]::Match($raw, '"200260"\s*\{')
             if ($m.Success) {
                 $start = $m.Index + $m.Length; $depth = 1; $blk = ''
@@ -398,6 +451,9 @@ function Get-SteamLaunchOptionStatus {
                     $result.VdfPaths += $vdf.FullName
                     if ($blk -match '"LaunchOptions"\s+"((?:\\.|[^"\\])*)"') {
                         $result.LaunchOptions = ($Matches[1] -replace '\\"', '"' -replace '\\\\', '\')
+                    }
+                    if ($globalOff -or $blk -match '"OverlayAppEnable"\s+"0"' -or $blk -match '"DisableOverlay"\s+"1"') {
+                        $result.SteamOverlayDisabled = $true
                     }
                 }
             }
@@ -568,6 +624,25 @@ function Get-IniSectionValue {
     return $null
 }
 
+function Test-IsDxvkDll {
+    param([string]$DllPath)
+    if (-not (Test-Path -LiteralPath $DllPath)) { return $false }
+    try {
+        $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
+        $sig = "$($vi.ProductName) $($vi.FileDescription) $($vi.CompanyName) $($vi.OriginalFilename)"
+        if ($sig -match 'DXVK') { return $true }
+    } catch {}
+    $manifest = Join-Path $BackupRoot 'dxvk_installed.json'
+    if (Test-Path -LiteralPath $manifest) {
+        try {
+            $m = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+            $leaf = Split-Path -Leaf $DllPath
+            if ($m.Files -contains $leaf) { return $true }
+        } catch {}
+    }
+    return $false
+}
+
 function Get-ArkhamInstallAudit {
     param([string]$InstallDir, [string]$DocCfgDir)
     $win32   = Join-Path $InstallDir 'Binaries\Win32'
@@ -592,7 +667,53 @@ function Get-ArkhamInstallAudit {
                  elseif ($sm5Len -eq 0) { 'Missing' }
                  else { "Custom ($sm5Len bytes)" }
 
-    $dxvkFiles = @('d3d11.dll', 'dxgi.dll', 'd3d9.dll') | Where-Object { Test-Path (Join-Path $win32 $_) }
+    $dxvkFiles = @()
+    $wrapperMods = New-Object System.Collections.Generic.List[string]
+    $hasReShadeOrSk = $false
+    $hasAsiLoader = $false
+    foreach ($dllName in @('d3d11.dll', 'dxgi.dll', 'd3d9.dll', 'dinput8.dll', 'version.dll')) {
+        $dllPath = Join-Path $win32 $dllName
+        if (-not (Test-Path -LiteralPath $dllPath)) { continue }
+        $sig = ''
+        try {
+            $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($dllPath)
+            $sig = "$($vi.ProductName) $($vi.FileDescription) $($vi.CompanyName)"
+        } catch {}
+        if ($dllName -in @('d3d11.dll', 'dxgi.dll', 'd3d9.dll') -and (Test-IsDxvkDll -DllPath $dllPath)) {
+            $dxvkFiles += $dllName
+            $wrapperMods.Add("$dllName (DXVK)")
+        } elseif ($sig -match 'ReShade' -or (Test-Path (Join-Path $win32 'ReShade.ini'))) {
+            $hasReShadeOrSk = $true
+            $wrapperMods.Add("$dllName (ReShade)")
+        } elseif ($sig -match 'Special K' -or (Test-Path (Join-Path $win32 'SpecialK.ini')) -or (Test-Path (Join-Path $win32 'SpecialK32.dll'))) {
+            $hasReShadeOrSk = $true
+            $wrapperMods.Add("$dllName (Special K)")
+        } elseif ($dllName -in @('dinput8.dll', 'version.dll')) {
+            $hasAsiLoader = $true
+            $wrapperMods.Add("$dllName (ASI/Plugin Loader)")
+        } else {
+            $hasReShadeOrSk = $true
+            $wrapperMods.Add("$dllName (Third-Party Hook)")
+        }
+    }
+
+    $overhaulSignals = New-Object System.Collections.Generic.List[string]
+    if (Test-Path (Join-Path $win32 'Console.txt')) { $overhaulSignals.Add('Console.txt') }
+    if ((Test-Path (Join-Path $InstallDir 'BmGame\DLC')) -and @(Get-ChildItem (Join-Path $InstallDir 'BmGame\DLC') -Directory -ErrorAction SilentlyContinue).Count -gt 0) {
+        $overhaulSignals.Add('Custom BmGame\DLC folder')
+    }
+    if ((Test-Path (Join-Path $InstallDir 'DLC')) -and @(Get-ChildItem (Join-Path $InstallDir 'DLC') -Directory -ErrorAction SilentlyContinue).Count -gt 0) {
+        $overhaulSignals.Add('Custom DLC folder')
+    }
+    $bmL = Join-Path $win32 'BmLauncher.exe'
+    if (Test-Path $bmL) {
+        try {
+            $lvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($bmL)
+            if ("$($lvi.ProductName) $($lvi.FileDescription)" -match 'CityLauncher|Advanced') {
+                $overhaulSignals.Add('CityLauncher / Custom BmLauncher')
+            }
+        } catch {}
+    }
 
     $upkCur = Join-Path $cooked 'BmGame.upk'
     $upkBak = Join-Path $cooked 'BmGame.upk.bak'
@@ -609,9 +730,11 @@ function Get-ArkhamInstallAudit {
     $inLines = if (Test-Path $bmInputIni) { Get-Content $bmInputIni } else { @() }
 
     $fsoBypass = $false
+    $highDpiAware = $false
     try {
         $layerVal = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" -Name $exePath -ErrorAction SilentlyContinue).$exePath
         $fsoBypass = ($layerVal -match 'DISABLEDXMAXIMIZEDWINDOWEDMODE')
+        $highDpiAware = ($layerVal -match 'HIGHDPIAWARE')
     } catch {}
 
     $moviesDir = Join-Path $InstallDir 'BmGame\Movies'
@@ -629,6 +752,11 @@ function Get-ArkhamInstallAudit {
         Sm5Size          = $sm5Len
         Sm5Status        = $sm5Status
         DxvkDlls         = $dxvkFiles
+        WrapperMods      = @($wrapperMods | Select-Object -Unique)
+        HasReShadeOrSk   = $hasReShadeOrSk
+        HasAsiLoader     = $hasAsiLoader
+        HasOverhaulMod   = ($overhaulSignals.Count -gt 0)
+        OverhaulSignals  = @($overhaulSignals | Select-Object -Unique)
         UpkCurSize       = $upkCurSize
         UpkCurHash       = $upkCurHash
         UpkBakHash       = $upkBakHash
@@ -646,6 +774,7 @@ function Get-ArkhamInstallAudit {
         MouseSmoothing   = (Get-IniSectionValue -Lines $inLines -Section 'Engine.PlayerInput' -Key 'bEnableMouseSmoothing')
         FastBootMovies   = $fastBootState
         FsoDisabled      = $fsoBypass
+        HighDpiAware     = $highDpiAware
         BmEngineExists   = (Test-Path $bmIni)
         BmEngineReadOnly = ((Test-Path $bmIni) -and (Get-Item $bmIni).IsReadOnly)
     }
@@ -1099,14 +1228,16 @@ function Get-PresetMeta {
 
 function Set-FullscreenOptimizationBypass {
     param([string]$InstallDir, [switch]$Remove)
-    $exePath = Join-Path $InstallDir 'Binaries\Win32\BatmanAC.exe'
     $regPath = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
-    if ($Remove) {
-        if (Test-Path $regPath) { Remove-ItemProperty -Path $regPath -Name $exePath -ErrorAction SilentlyContinue }
-        return
+    foreach ($exeName in @('BatmanAC.exe', 'BmLauncher.exe')) {
+        $exePath = Join-Path $InstallDir "Binaries\Win32\$exeName"
+        if ($Remove) {
+            if (Test-Path $regPath) { Remove-ItemProperty -Path $regPath -Name $exePath -ErrorAction SilentlyContinue }
+        } elseif (Test-Path $exePath) {
+            if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
+            New-ItemProperty -Path $regPath -Name $exePath -Value '~ DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE' -PropertyType String -Force | Out-Null
+        }
     }
-    if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
-    New-ItemProperty -Path $regPath -Name $exePath -Value '~ DISABLEDXMAXIMIZEDWINDOWEDMODE' -PropertyType String -Force | Out-Null
 }
 
 function Install-Dx11ShaderFix {
@@ -1194,11 +1325,27 @@ function Remove-DxvkWrapper {
     param([string]$InstallDir)
     $win32 = Join-Path $InstallDir 'Binaries\Win32'
     $manifest = Join-Path $BackupRoot 'dxvk_installed.json'
-    foreach ($f in @('d3d11.dll', 'dxgi.dll', 'd3d9.dll', 'dxvk.conf')) {
+    foreach ($f in @('d3d11.dll', 'dxgi.dll', 'd3d9.dll')) {
         $p = Join-Path $win32 $f
-        if (Test-Path $p) {
-            Remove-Item $p -Force
-            Write-Host "[OK] Removed DXVK file: $f" -ForegroundColor Green
+        if (Test-Path -LiteralPath $p) {
+            if (Test-IsDxvkDll -DllPath $p) {
+                Remove-Item -LiteralPath $p -Force
+                Write-Host "[OK] Removed DXVK file: $f" -ForegroundColor Green
+                $preBak = "$p.pre_dxvk.bak"
+                if (Test-Path -LiteralPath $preBak) {
+                    Move-Item -LiteralPath $preBak -Destination $p -Force
+                    Write-Host "[OK] Restored your original non-DXVK $f (ReShade/Special K)." -ForegroundColor Green
+                }
+            } else {
+                Write-Host "[i] Preserved non-DXVK $f (e.g. ReShade / Special K mod)." -ForegroundColor Cyan
+            }
+        }
+    }
+    $confPath = Join-Path $win32 'dxvk.conf'
+    if (Test-Path -LiteralPath $confPath) {
+        if ((Get-Content -LiteralPath $confPath -Raw -ErrorAction SilentlyContinue) -match '32-bit LAA memory ceiling for Batman: Arkham City GOTY') {
+            Remove-Item -LiteralPath $confPath -Force
+            Write-Host "[OK] Removed toolkit dxvk.conf" -ForegroundColor Green
         }
     }
     Get-ChildItem $win32 -Filter 'BatmanAC*.dxvk-cache' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -1209,7 +1356,7 @@ function Install-DxvkWrapper {
     param([string]$InstallDir, [ValidateSet('dx11', 'dx9')]$ApiMode = 'dx11')
     Write-Banner "Optional DXVK Vulkan Translation Layer ($($ApiMode.ToUpper()))"
     Write-Host "Recommended especially for AMD Radeon RX, Intel Arc, or persistent D3D11 stutter." -ForegroundColor Yellow
-    Write-Host "NOTE: Close RTSS / MSI Afterburner / conflicting hooks if crashes occur." -ForegroundColor Gray
+    Write-Host "MOD SAFETY: Existing ReShade / Special K DLLs are backed up to *.pre_dxvk.bak (Texmod needs DX9 mode)." -ForegroundColor Gray
 
     $win32 = Join-Path $InstallDir 'Binaries\Win32'
     $tmpDir = Join-Path $PackageRoot '.tmp_dxvk'
@@ -1233,8 +1380,14 @@ function Install-DxvkWrapper {
         $dlls = if ($ApiMode -eq 'dx11') { @('d3d11.dll', 'dxgi.dll') } else { @('d3d9.dll') }
         foreach ($dll in $dlls) {
             $src = Join-Path $x32Dir.FullName $dll
+            $dst = Join-Path $win32 $dll
             if (-not (Test-Path $src)) { throw "Missing $dll in $($x32Dir.FullName)" }
-            Copy-Item $src (Join-Path $win32 $dll) -Force
+            if ((Test-Path -LiteralPath $dst) -and -not (Test-IsDxvkDll -DllPath $dst)) {
+                $preBak = "$dst.pre_dxvk.bak"
+                if (-not (Test-Path -LiteralPath $preBak)) { Move-Item -LiteralPath $dst -Destination $preBak -Force }
+                Write-Host "[!] Backed up existing third-party $dll -> $dll.pre_dxvk.bak (to avoid clobbering ReShade/Special K)." -ForegroundColor Yellow
+            }
+            Copy-Item $src $dst -Force
             $installed += $dll
         }
 
@@ -1648,10 +1801,37 @@ function Write-DiagnosticReport {
     if ($Hw.VirtualGamepads.Count -gt 0 -or $Hw.HidPadCount -gt 1) {
         $warnings += "[i] Virtual/Multiple Gamepad HID detected ($($Hw.VirtualGamepads -join ', ')): if camera spins nonstop, disable unused HID gamepads in Device Manager or use Menu [7] AllowJoystickInput=0 (KBM-only)."
     }
+    if ($Hw.TdrDelaySec -lt 8) {
+        $warnings += "[!] Windows GPU TDR Timeout is only $($Hw.TdrDelaySec)s: Run Script #3 ('3-Apply Windows Stability Tweaks (Admin).bat') to raise TdrDelay=10s for 1+ hour DX11 sessions."
+    }
+    if ($Hw.GameDvrEnabled) {
+        $warnings += "[!] Xbox Game Bar / GameDVR Capture is ON: background capture hooks can collide with overlays during long sessions. Turn OFF via Script #3 or Windows Gaming settings."
+    }
+    if ($Hw.AudioInjectorHooks.Count -gt 0) {
+        $warnings += "[i] OEM Audio Injector detected ($($Hw.AudioInjectorHooks -join ', ')): Nahimic / Sonic Studio hooks can freeze 32-bit Wwise/DX11 after 20-60 min. Close/pause them if audio/game locks up."
+    }
+    $extraOverlays = @($Hw.ActiveOverlays | Where-Object { $_ -ne 'NVIDIA Overlay (Alt+Z)' -and $_ -ne 'AMD Software Overlay' })
+    if ($extraOverlays.Count -gt 0) {
+        $warnings += "[i] Active background overlays/hooks ($($extraOverlays -join ', ')): Close RTSS, Discord Overlay, Overwolf, and Wallpaper Engine for crash-free long sessions."
+    }
+    if ($SteamOpt.Found -and ($Hw.ActiveOverlays -match 'NVIDIA Overlay|AMD Software') -and (-not $SteamOpt.SteamOverlayDisabled)) {
+        $warnings += "[!] GPU Overlay is active alongside Steam Overlay: turn OFF 'Enable the Steam Overlay while in-game' in Steam Settings to keep a single clean overlay."
+    }
+    if ($Hw.PageFileMB -gt 0 -and $Hw.PageFileMB -lt 4096 -and $Hw.RamGB -le 8.5) {
+        $warnings += "[i] Windows Pagefile is small ($($Hw.PageFileMB) MB) on <=8 GB RAM: let Windows manage or set >=4096 MB to avoid long-session 'Out of Memory' errors."
+    }
+    if ($Audit.HasOverhaulMod) {
+        $warnings += "[i] Overhaul/Custom Mod detected ($($Audit.OverhaulSignals -join ', ')): this toolkit preserves all overhaul UPK/DLC files and patches INI keys non-destructively."
+    }
+    if ($Audit.HasReShadeOrSk) {
+        $warnings += "[i] Third-party graphics wrapper detected ($($Audit.WrapperMods -join ', ')): DXVK installer/uninstaller will back up and never delete ReShade/Special K DLLs (note: Texmod requires DX9)."
+    }
 
-    $dxvkSummary = if ($Audit.DxvkDlls.Count -gt 0) { ($Audit.DxvkDlls -join ', ') } else { 'Not Installed (Pure Native D3D)' }
+    $dxvkSummary = if ($Audit.DxvkDlls.Count -gt 0) { ($Audit.DxvkDlls -join ', ') } elseif ($Audit.WrapperMods.Count -gt 0) { ($Audit.WrapperMods -join ', ') } else { 'Not Installed (Pure Native D3D)' }
     $presetName = if ($PresetMeta) { $PresetMeta.Name } else { 'Audit Only (No Changes Written)' }
     $presetDesc = if ($PresetMeta) { $PresetMeta.Description } else { 'Current on-disk state' }
+    $ovList = if ($Hw.ActiveOverlays.Count -gt 0) { ($Hw.ActiveOverlays -join ', ') } else { 'None detected' }
+    $audList = if ($Hw.AudioInjectorHooks.Count -gt 0) { ($Hw.AudioInjectorHooks -join ', ') } else { 'None active' }
 
     $report = @"
 BATMAN: ARKHAM CITY GOTY - UNIVERSAL FIX DIAGNOSTIC REPORT
@@ -1664,8 +1844,9 @@ GAME INSTALLATION:
   Backup File   : $BackupFile
 
 SYSTEM HARDWARE:
+  OS            : $($Hw.OsCaption)
   CPU           : $($Hw.CpuName) ($($Hw.CpuCores)C / $($Hw.CpuThreads)T) | Hybrid P/E: $($Hw.IsHybridCpu) (P-Core Mask: $($Hw.PCoreMask))
-  RAM           : $($Hw.RamGB) GB
+  RAM / Pagefile: $($Hw.RamGB) GB RAM | Pagefile Allocated: $($Hw.PageFileMB) MB
   Display       : $($Hw.ScreenWidth)x$($Hw.ScreenHeight) @ $($Hw.ScreenHz)Hz
   Hybrid MUX    : $($Hw.IsHybridLaptop)
 GPUs:
@@ -1674,9 +1855,12 @@ $gpuLines
 RUNTIMES & WINDOWS STABILITY:
   Control Flow Guard (BatmanAC)  : $($Hw.CfgExeState) | Mandatory ASLR: $($Hw.AslrExeState) (Recommended: OFF via script #3)
   Control Flow Guard (Launcher)  : $($Hw.CfgLauncherState) (Recommended: OFF via script #3)
-  Windows MPO Disabled           : $($Hw.MpoDisabled) (OverlayTestMode=5)
-  Fullscreen Optimizations Bypass: $($Audit.FsoDisabled)
+  Windows MPO / GPU TDR Guard    : MPO Off=$($Hw.MpoDisabled) | TdrDelay=$($Hw.TdrDelaySec)s (Recommended: 10s)
+  Xbox Game Bar / GameDVR        : $(if ($Hw.GameDvrEnabled) { 'ON (Risky - disable via script #3)' } else { 'OFF (Safe)' })
+  Fullscreen Opt. & High-DPI Fix : FSO Bypass=$($Audit.FsoDisabled) | HighDPI Aware=$($Audit.HighDpiAware)
   Steam Original Icon Launch Opt : $(if ($SteamOpt.Found) { if ($SteamOpt.LaunchOptions) { $SteamOpt.LaunchOptions } else { 'Default (BmLauncher.exe)' } } else { 'Non-Steam / N/A' })
+  Steam Overlay Disabled         : $($SteamOpt.SteamOverlayDisabled)
+  Active Overlays / Audio Hooks  : Overlays=[$ovList] | Audio=[$audList]
   DirectX June 2010 (x86)        : $($Hw.DxJune2010Ready)
   Visual C++ x86 Runtimes        : $($Hw.VcX86Ready)
   NVIDIA PhysX Installed         : $($Hw.PhysXVersion)
@@ -1685,7 +1869,8 @@ RUNTIMES & WINDOWS STABILITY:
 
 GAME & MOD HEALTH:
   DX11 Shader Cache (SM5)        : $($Audit.Sm5Status)
-  DXVK Wrapper (Win32)           : $dxvkSummary
+  Wrappers / DXVK (Win32)        : $dxvkSummary
+  Overhaul / Custom Mod Signals  : $(if ($Audit.HasOverhaulMod) { ($Audit.OverhaulSignals -join ', ') } else { 'None (Standard + Safe Mod Compatible)' })
   BmGame.upk                     : $($Audit.UpkStatus)
   Active Config Snapshot         : AllowD3D11=$($Audit.AllowD3D11) | PoolSize=$($Audit.PoolSize) | Hysteresis=$($Audit.HysteresisLimit) | Tessellation=$($Audit.Tessellation) | PhysXLevel=$($Audit.PhysXLevel) | SmoothFPS=$($Audit.SmoothFrameRate) (Max=$($Audit.MaxSmoothedFps)) | MouseSmoothing=$($Audit.MouseSmoothing) | FastBoot=$($Audit.FastBootMovies) | ReadOnly=$($Audit.BmEngineReadOnly)
 
@@ -1809,7 +1994,9 @@ if ($Mode -eq 'Menu') {
     switch ($topChoice.ToUpper()) {
         '2' {
             $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
-            Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`""
+            $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`""
+            if ($autoDir) { $argStr += " -InstallDir `"$autoDir`"" }
+            Start-Process powershell -Verb RunAs -ArgumentList $argStr
             exit 0
         }
         '3' {
@@ -1944,6 +2131,8 @@ if ($Mode -eq 'Menu') {
     Write-Host "Display        : $($hw.ScreenWidth)x$($hw.ScreenHeight) @ $($hw.ScreenHz)Hz" -ForegroundColor Gray
     Write-Host "DX11 SM5 Cache : $($audit.Sm5Status)" -ForegroundColor $(if ($audit.Sm5Status -match 'Stock') { 'Yellow' } else { 'Green' })
     Write-Host "BmGame.upk     : $($audit.UpkStatus)" -ForegroundColor Gray
+    if ($audit.HasOverhaulMod) { Write-Host "Overhaul Mods  : $($audit.OverhaulSignals -join ', ') (Custom files kept untouched)" -ForegroundColor Cyan }
+    if ($audit.HasReShadeOrSk) { Write-Host "Wrappers Found : $($audit.WrapperMods -join ', ') (Preserved cleanly)" -ForegroundColor Cyan }
     Write-Host "Recommended    : $($autoMeta.Description)" -ForegroundColor Green
     Write-Host ""
     Write-Host "Choose your graphics/API preset:" -ForegroundColor Cyan
@@ -1997,8 +2186,13 @@ if ($Mode -eq 'Menu') {
         if (-not [string]::IsNullOrWhiteSpace($kPick)) { $catwomanKey = $kPick.Trim() }
     }
 
-    $roAns = Read-Host "Lock BmEngine.ini Read-Only so stock BmLauncher never resets PoolSize=512? [Y/N] (Enter = Y)"
-    $LockReadOnly = ($roAns -notmatch '^[Nn]')
+    if ($audit.HasOverhaulMod) {
+        $roAns = Read-Host "Overhaul mod detected: Lock BmEngine.ini Read-Only anyway (stops stock BmLauncher resets)? [Y/N] (Enter = N)"
+        $LockReadOnly = ($roAns -match '^[Yy]')
+    } else {
+        $roAns = Read-Host "Lock BmEngine.ini Read-Only so stock BmLauncher never resets PoolSize=512? [Y/N] (Enter = Y)"
+        $LockReadOnly = ($roAns -notmatch '^[Nn]')
+    }
     if ($audit.StoreType -notmatch 'Steam') {
         $lnkAns = Read-Host "Non-Steam build: create Desktop shortcut for P-Core Launcher? [Y/N] (Enter = Y)"
         $CreateDesktopShortcuts = ($lnkAns -notmatch '^[Nn]')
@@ -2062,7 +2256,14 @@ if ($audit.StoreType -match 'Steam') {
 Write-Host "Full Report    : $ReportPath" -ForegroundColor Cyan
 
 if ($Mode -eq 'Menu') {
-    $runWin = Read-Host "`nApply Windows Stability Tweaks (CFG/ASLR Off for BatmanAC.exe - Admin UAC)? [Y/N]"
+    if ($hw.TdrDelaySec -lt 8 -or $hw.GameDvrEnabled -or $hw.AudioInjectorHooks.Count -gt 0 -or $hw.CfgExeState -ne 'OFF') {
+        Write-Host "`nLong-Session Windows 10/11 Stability Recommendations:" -ForegroundColor Yellow
+        if ($hw.CfgExeState -ne 'OFF') { Write-Host "  - CFG Exploit Protection still default System ON (Script #3 sets OFF atomically)" -ForegroundColor Gray }
+        if ($hw.TdrDelaySec -lt 8) { Write-Host "  - GPU TDR Timeout is $($hw.TdrDelaySec)s (recommend 10s via Script #3 for DX11 sessions)" -ForegroundColor Gray }
+        if ($hw.GameDvrEnabled) { Write-Host "  - Xbox Game Bar / GameDVR is ON (disable via Script #3 to avoid overlay clashes)" -ForegroundColor Gray }
+        if ($hw.AudioInjectorHooks.Count -gt 0) { Write-Host "  - Active Audio Hook detected: $($hw.AudioInjectorHooks -join ', ')" -ForegroundColor Gray }
+    }
+    $runWin = Read-Host "`nApply Windows 10/11 Stability Tweaks (CFG/ASLR Off, MPO, TDR 10s, GameDVR, Defender - Admin UAC)? [Y/N]"
     if ($runWin -match '^[Yy]') {
         $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
         Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`" -InstallDir `"$installDir`""

@@ -14,9 +14,9 @@ Built to cover **every PC hardware tier** — from official **Minimum Spec PCs (
 ## Folder Contents
 
 - [`arkham_city_fixes/`](./arkham_city_fixes/)
-  - `1-Click Apply Arkham City Fixes.bat` — Main interactive 1-click installer (`v1.1.0`): hardware profiler, **direct original Steam Desktop shortcut patching (no 2nd `.exe`)**, DX11 shader fix, Fast-Boot, Catwoman Quickfire Disarm, SaveData snapshots, & optional DXVK manager
-  - `2-Restore Original Settings.bat` — Complete 1-click rollback of all INIs, Steam Launch Options, shaders, startup movies, DXVK DLLs, and Windows mitigations
-  - `3-Apply Windows Stability Tweaks (Admin).bat` — Targeted Control Flow Guard (CFG) & Mandatory ASLR bypass + optional Windows MPO (`OverlayTestMode = 5`) fix
+  - `1-Click Apply Arkham City Fixes.bat` — Main interactive 1-click installer (`v1.2.0`): hardware profiler, **direct original Steam Desktop shortcut patching (no 2nd `.exe`)**, multi-mod safety (`ReShade`/`Special K`/`ASI`/Overhauls/`BmGame.upk`), DX11 shader fix, Fast-Boot, Catwoman Quickfire Disarm, SaveData snapshots, & optional mod-safe DXVK manager
+  - `2-Restore Original Settings.bat` — Complete 1-click rollback of all INIs, Steam Launch Options, shaders, startup movies, DXVK DLLs (restores `*.pre_dxvk.bak`), Defender/TDR/GameDVR, and Windows mitigations
+  - `3-Apply Windows Stability Tweaks (Admin).bat` — Windows 10 & 11 long-session stability: atomic CFG & Mandatory ASLR bypass + optional MPO (`OverlayTestMode = 5`), `TdrDelay = 10s`, `GameDVR` Off, Defender folder exclusion, and active Nahimic audio-hook pause
   - `README_PUBLIC_GUIDE.md` — Detailed hardware tier matrix & troubleshooting guide
   - `what really cause of this and what are fixed.txt` — Deep technical breakdown of every engine, DX11, and in-game gameplay bug fixed
   - `scripts/ArkhamCityFixToolkit.ps1` & `scripts/Apply-WindowsTweaks.ps1` — Clean, human-readable PowerShell automation
@@ -31,13 +31,13 @@ Built to cover **every PC hardware tier** — from official **Minimum Spec PCs (
    ```
 2. Close *Batman: Arkham City GOTY* and `BmLauncher.exe`.
 3. Open `arkham_city_fixes/` and double-click **`1-Click Apply Arkham City Fixes.bat`**, then choose **`[1]`**.
-   - Automatically detects your **true 64-bit GPU VRAM**, display resolution & refresh rate (`Hz`), Intel hybrid P/E-core topology, conflicting virtual gamepads (`vJoy` / `ViGEm`), CPU vendor, runtimes, and stock DX11 `GlobalShaderCache-PC-D3D-SM5.bin`.
+   - Automatically detects your **true 64-bit GPU VRAM**, display resolution & refresh rate (`Hz`), Intel hybrid P/E-core topology, conflicting virtual gamepads (`vJoy` / `ViGEm`), **existing mods (`ReShade`, `Special K`, ASI loaders, overhauls, modded `BmGame.upk`)**, **background hooks (RTSS, Nahimic, GameDVR, TdrDelay, Steam global/per-app overlay)**, CPU vendor, runtimes, and stock DX11 `GlobalShaderCache-PC-D3D-SM5.bin`.
    - Choose a preset tailored to your GPU (`DX11_MaxSmooth_RTX`, `DX11_CrashProof_Smooth`, `DX11_Balanced_Tessellation`, `DX9_UltraStable_Smooth`, `Balanced4GB_DX9`, or `MinSpec_DX9`).
-   - Pick a physics-safe FPS target (**Monitor-Matched <= 144 Hz**, **90 FPS Zero-Glitch Sweet-Spot**, **120 FPS Smooth**, **60 FPS Cool**, or Uncapped with driver-cap warning), PhysX level, **Fast-Boot** (skips all unskippable intro logos while preserving story cutscenes), **Catwoman Quickfire Disarm (`CI_QuickWhip`)**, mouse smoothing removal, and read-only INI protection.
+   - Pick a physics-safe FPS target (**Monitor-Matched <= 144 Hz**, **90 FPS Zero-Glitch Sweet-Spot**, **120 FPS Smooth**, **60 FPS Cool**, or Uncapped with driver-cap warning), PhysX level, **Fast-Boot** (skips all unskippable intro logos while preserving story cutscenes), **Catwoman Quickfire Disarm (`CI_QuickWhip`)**, mouse smoothing removal, **High-DPI (`HIGHDPIAWARE`) scaling fix**, and read-only INI protection.
    - Patches Steam's `localconfig.vdf` so your **original Steam Desktop icon & Steam Play button** launch `BatmanAC.exe` directly with **P-Core Affinity** — **zero second `.exe`**, **zero duplicate Desktop shortcut**, and **100% Steam Achievements + Overlay + Cloud Sync**.
    - Confirm **`[Y]`** when prompted to patch the buggy stock Steam SM5 DX11 lighting shader cache (`425,579` bytes -> `425,942` bytes via live `ks202005/CityLauncherX`).
-4. Run **`3-Apply Windows Stability Tweaks (Admin).bat`** for Windows 11 Exploit Protection stability (single atomic `Set-ProcessMitigation` disable of CFG & Mandatory ASLR strictly for `BatmanAC.exe` & `BmLauncher.exe`) and optional MPO fix.
-5. **AMD Radeon RX / Intel Arc / Persistent D3D11 Stutter:** Open `1-Click Apply Arkham City Fixes.bat` -> **`[5]`** to install **32-bit (`x32`) DXVK** with 32-bit LAA-safe `dxvk.conf`.
+4. Run **`3-Apply Windows Stability Tweaks (Admin).bat`** for **Windows 10 & Windows 11** long-session stability (single atomic `Set-ProcessMitigation` disable of CFG & Mandatory ASLR strictly for `BatmanAC.exe` & `BmLauncher.exe`, optional MPO fix, `TdrDelay=10s`, `GameDVR` Off, Defender folder exclusion, and active Nahimic audio-hook pause).
+5. **AMD Radeon RX / Intel Arc / Persistent D3D11 Stutter:** Open `1-Click Apply Arkham City Fixes.bat` -> **`[5]`** to install **32-bit (`x32`) DXVK** with 32-bit LAA-safe `dxvk.conf` (automatically backs up ReShade/Special K DLLs cleanly).
 
 To undo everything completely at any time, run **`2-Restore Original Settings.bat`**.
 
@@ -50,8 +50,9 @@ To undo everything completely at any time, run **`2-Restore Original Settings.ba
 3. **Stock Steam GOTY DX11 Lighting Bug:** Steam distributes a broken `425,579`-byte `GlobalShaderCache-PC-D3D-SM5.bin`. Option `[4]` backs it up permanently and fetches the verified `425,942`-byte SM5 + `643,645`-byte SM3 fix on user confirmation.
 4. **High-Refresh Gameplay Without Physics Softlocks (`90 / 120 / <=144 FPS`):** Disables `UseVsync` stalls (`144 -> 72 -> 48 FPS` halving), prevents `MinSmoothedFrameRate` slow-motion drops, and provides physics-safe caps (`90`–`144 FPS`) that prevent cape stretch, dive-glide stalls, and vent/elevator softlocks.
 5. **Gameplay, Input, Save Softlock & Calendar Man Protections:** Fixes Catwoman's broken keyboard Quickfire Disarm (`CI_QuickWhip` inside `[Engine.PlayerInput]` of `UserInput.ini`), adds `AllowJoystickInput=0/1` & Virtual HID detection for camera spinning, creates rolling backups of **actual active Steam Cloud & local `SaveData`** against boss/autosave softlocks (`[9]`), documents the `24-bit 48000 Hz` Wwise audio fix and offline `2012/2013` Calendar Man achievement dates (`[8]`), and includes `BmGame.upk` mod backup protection (e.g. for *Faster Gliding*).
-6. **Actual Fast-Boot (Unskippable Intro Skip):** *Batman: Arkham City* ignores `;StartupMovies=Startup.swf` INI edits and `-nostartupmovies`. Fast-Boot cleanly renames only the 5 intro splash files inside `BmGame\Movies\` (`Startup.swf`, `StartupNV.swf`, `Startup_original.swf`, `bac_logo.usm`, `bac_logo_fra.usm` -> `*.bak`), leaving every story cutscene intact and restoring them automatically on rollback.
-7. **RTX 50 Series / AMD / Intel CPU & GPU Protections:** Prevents single-digit PhysX crashes (including Blackwell's dropped 32-bit CUDA GPU PhysX), pins hybrid Intel P-cores to avoid E-core frame-time spikes, and detects legacy `AMD Dual-Core Optimizer`.
+6. **Actual Fast-Boot (Unskippable Intro Skip) & High-DPI Fix:** *Batman: Arkham City* ignores `;StartupMovies=Startup.swf` INI edits and `-nostartupmovies`. Fast-Boot cleanly renames only the 5 intro splash files inside `BmGame\Movies\` (`Startup.swf`, `StartupNV.swf`, `Startup_original.swf`, `bac_logo.usm`, `bac_logo_fra.usm` -> `*.bak`), leaving every story cutscene intact, while `HIGHDPIAWARE` prevents blurred/cropped scaling on 125–150% laptops.
+7. **Other Mods Compatibility + Win10/11 Long-Session Stability:** Preserves ReShade/Special K/ASI/Overhaul/UPK mods safely (DXVK checks DLL signatures and never deletes third-party hooks), detects background RTSS/Nahimic/Discord/GameDVR/TDR/Pagefile bottlenecks, and lets Script `#3` harden `TdrDelay=10s`, `GameDVR Off`, Defender exclusions, and active Nahimic audio hooks cleanly on Windows 10 & 11.
+8. **RTX 50 Series / AMD / Intel CPU & GPU Protections:** Prevents single-digit PhysX crashes (including Blackwell's dropped 32-bit CUDA GPU PhysX), pins hybrid Intel P-cores to avoid E-core frame-time spikes, and detects legacy `AMD Dual-Core Optimizer`.
 
 ---
 

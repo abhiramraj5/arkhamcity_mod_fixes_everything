@@ -161,15 +161,28 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
 - DX11 Shader Fix [4]:
     * Backs up original 425,579-byte SM5 & SM3 caches, installs verified
       425,942-byte SM5 & SM3 shader caches (fixes DX11 lighting/bloom glitches)
-- Optional DXVK Wrapper [5]:
+- Optional DXVK Wrapper [5] (Mod-Safe):
     * Installs official 32-bit (x32) DXVK DLLs (d3d11.dll + dxgi.dll for DX11,
       or d3d9.dll for DX9) + 32-bit-safe dxvk.conf (dxgi.maxDeviceMemory=2048)
       to cure AMD / Intel Arc / native D3D11 draw-call stutter
-- Windows Stability & Original Steam Shortcut Launch:
+    * Inspects FileVersionInfo before touching DLLs: backs up ReShade /
+      Special K DLLs to *.pre_dxvk.bak on install, never deletes third-party
+      hooks on uninstall, and restores *.pre_dxvk.bak cleanly on removal
+- Multi-Mod & Overhaul Compatibility:
+    * Detects ReShade, Special K, ASI Loaders (dinput8/version), CityLauncher,
+      Console.txt, and custom DLC folders; preserves all custom packages/UPKs,
+      keeps INI edits strictly key-level, and advises DX9 mode for Texmod
+- Windows 10/11 Long-Session Stability & Original Steam Shortcut Launch:
     * Script #3 (Admin): Atomic single-call Set-ProcessMitigation disabling CFG
       and Mandatory ASLR strictly for BatmanAC.exe & BmLauncher.exe + optional
-      Windows MPO disable (OverlayTestMode=5)
-    * Per-user AppCompatFlags: DISABLEDXMAXIMIZEDWINDOWEDMODE on BatmanAC.exe
+      Windows MPO disable (OverlayTestMode=5), GPU TdrDelay=10s (stops 2s DX11
+      driver timeouts), GameDVR Off, Windows Defender folder exclusion (stops
+      real-time .upk/.tfc AV traversal stutters), and active Nahimic audio hook
+      pause (prevents 30-60 min Wwise/DX11 lockups), all tracked & reversible
+    * Per-user AppCompatFlags: DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE on
+      both BatmanAC.exe & BmLauncher.exe (fixes Win10/11 125-150% DPI scaling)
+    * Background Audit: Scans RTSS, Afterburner, Discord, Overwolf, Nahimic,
+      Pagefile size, and Steam global/per-app EnableGameOverlay status
     * Steam LaunchOptions (localconfig.vdf AppID 200260): Original Steam icon
       launches BatmanAC.exe directly with Hybrid CPU P-Core affinity (zero 2nd
       .exe or duplicate shortcut, 100% Steam Overlay & Achievements safe)
