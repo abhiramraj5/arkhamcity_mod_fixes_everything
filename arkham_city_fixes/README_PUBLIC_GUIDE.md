@@ -13,10 +13,10 @@ Engineered for **all PC specs** — from official **Minimum Spec PCs (512 MB VRA
 
 1. Close *Batman: Arkham City GOTY* (and `BmLauncher.exe`).
 2. Double-click **`1-Click Apply Arkham City Fixes.bat`** and choose **`[1]`**.
-   - Auto-detects your **true 64-bit GPU VRAM**, **display resolution & refresh rate (Hz)**, **Intel hybrid P-cores/E-cores**, **AMD Ryzen / legacy Dual-Core Optimizer**, **PhysX / DirectX / .NET 3.5 runtimes**, **DX11 `GlobalShaderCache-PC-D3D-SM5.bin` bug**, **DXVK**, and existing **`BmGame.upk` mods**.
-   - Lets you choose **Monitor-Matched Unlocked FPS (>60 FPS up to 144 FPS physics-safe)**, **120 FPS**, **Fully Uncapped (`bSmoothFrameRate=FALSE`)**, or **60 FPS Cool Laptop**.
-   - Saves permanent backups to `backups\` and `Documents\WB Games\Batman Arkham City GOTY\BmGame\Config\_arkham_city_fixes_backups\`.
-   - Generates `-nolauncher` launchers (`launchers\` + Desktop shortcut) that pin Intel hybrid CPUs to **Performance cores** automatically.
+   - Auto-detects your **true 64-bit GPU VRAM**, **display resolution & refresh rate (Hz)**, **Intel hybrid P-cores/E-cores**, **conflicting virtual gamepads (`vJoy` / `ViGEm`)**, **AMD Ryzen / legacy Dual-Core Optimizer**, **PhysX / DirectX / .NET 3.5 runtimes**, **DX11 `GlobalShaderCache-PC-D3D-SM5.bin` bug**, **DXVK**, and existing **`BmGame.upk` mods**.
+   - Lets you choose **Monitor-Matched Physics-Safe (<= 144 Hz)**, **90 FPS Zero-Glitch Sweet-Spot**, **120 FPS Smooth**, **60 FPS Cool Laptop**, or **Uncapped** (with external driver-cap warning against >144 FPS cape/grapple bugs).
+   - Saves permanent backups + rolling **Steam Cloud (`userdata\...\200260\remote`) & `Documents\SaveData`** snapshots to `backups\` and `Documents\WB Games\Batman Arkham City GOTY\BmGame\Config\_arkham_city_fixes_backups\`.
+   - Applies **direct `BatmanAC.exe` + Hybrid P-Core Affinity directly to your original Steam Desktop shortcut / Play button** (`localconfig.vdf` `%command%`) — **zero second `.exe`**, **zero duplicate Desktop icon**, and **100% Steam Achievements & Overlay safe** (`BmLauncher.exe` stays untouched under Menu `[8]`).
 3. Recommended for DX11 stability:
    - Choose **`[4]`** (or confirm during setup) to install the verified **DX11 Lighting Shader Fix** (`GlobalShaderCache-PC-D3D-SM5.bin`, `425,942` bytes, with backup).
    - Run **`3-Apply Windows Stability Tweaks (Admin).bat`** to disable **Control Flow Guard (CFG)** and **Mandatory ASLR** strictly for `BatmanAC.exe` and `BmLauncher.exe` (and optionally disable Windows **MPO** `OverlayTestMode = 5`).
@@ -46,7 +46,7 @@ To undo everything completely at any time, double-click **`2-Restore Original Se
 * **NVIDIA RTX 50 Series (`5060–5090`):** Blackwell dropped 32-bit CUDA GPU PhysX acceleration; keep **`PhysXLevel=0` (Off)** to avoid single-digit CPU PhysX drops/crashes, and cap max FPS `<= 144 FPS`.
 * **NVIDIA RTX 30 / 40 Series & Hybrid Optimus Laptops:** Keep `PoolSize <= 2048` (32-bit LAA safety), avoid `Automatic Display Switching` if `LiveKernelEvent 1b8` black screens appear, and avoid stacking Steam Overlay + NVIDIA `Alt+Z` + RTSS.
 * **AMD Radeon (`RX 500–9070`) & Ryzen (`5 / 7 / 9`):** `PhysXLevel` is forced to `0`. If native D3D11 draw calls stutter on AMD, use option **`[5]` (DXVK `x32 d3d11.dll` + `dxgi.dll`)** or **`DX9_UltraStable_Smooth`**. Also uninstall legacy `AMD Dual-Core Optimizer` if present on Windows.
-* **Intel Arc (`A380–B580`) & Intel Hybrid (`i5 / i7 / i9 / Core Ultra`):** Launch via `launchers\` or Desktop shortcut so `BatmanAC.exe` stays pinned to **Performance cores**; Arc GPUs pair best with **`DX11_CrashProof_Smooth` + Option `[5]` DXVK (`x32`)**.
+* **Intel Arc (`A380–B580`) & Intel Hybrid (`i5 / i7 / i9 / Core Ultra`):** Launch straight from your **original Steam Desktop shortcut / Play button** once patched so `BatmanAC.exe` stays pinned to **Performance cores** (or generated non-Steam helper on Epic/GOG); Arc GPUs pair best with **`DX11_CrashProof_Smooth` + Option `[5]` DXVK (`x32`)**.
 
 ---
 
@@ -54,10 +54,10 @@ To undo everything completely at any time, double-click **`2-Restore Original Se
 
 1. **Steam GOTY DX11 Shader Bug (`GlobalShaderCache-PC-D3D-SM5.bin`):** Steam ships a `425,579`-byte SM5 shader cache causing broken DX11 lighting/shadows; Option `[4]` installs the verified `425,942`-byte cache safely with backup.
 2. **Hidden `PoolSize=512` Stutter & Pop-In Trap:** `PCEngine.ini` resets `PoolSize` down to `512` MB. This pack raises `PoolSize=2048` (capped at `2048` so the 32-bit LAA binary never overflows ~3.5 GB VAS), sets `HysteresisLimit=0`, zeroes `MipFadeInSpeed0/1` & `MipFadeOutSpeed0/1` (eliminates blurry texture pop-in), doubles `SizeOfPermanentObjectPool=23200000`, and sets `MaxAnisotropy=16`.
-3. **Unlocked `>60 FPS` Without Breaking Physics:** Disables `UseVsync=False` (eliminates `144->72->48` drops) and configures `MaxSmoothedFrameRate` dynamically up to `144 FPS` (physics-safe ceiling) or fully uncapped (`bSmoothFrameRate=FALSE`).
-4. **Mouse Smoothing & Catwoman Quickfire Disarm:** Disables `bEnableMouseSmoothing=false` in `BmInput.ini` and provides Option **`[7]`** to restore Catwoman's missing keyboard `CI_QuickWhip` bind in `UserInput.ini`.
-5. **Fast-Boot & Launcher Bypass:** Renames ONLY the unskippable startup splash files inside `BmGame\Movies\` (`Startup.swf`, `StartupNV.swf`, `Startup_original.swf`, `bac_logo.usm`, `bac_logo_fra.usm`) to `*.bak` (leaving every story cutscene untouched, and 100% restored by `2-Restore Original Settings.bat`), comments out `;StartupMovies=Startup.swf` in `BmEngine.ini`, and launches `BatmanAC.exe -nolauncher` directly.
-6. **Faster Gliding (`BmGame.upk`) Mod Guard:** Option **`[6]`** detects if `BmGame.upk` is already modded, backs it up permanently to `backups\BmGame.upk.pre_toolkit.bak`, and lets you safely install *Faster Gliding* or revert to vanilla (`BmGame.upk.bak`).
+3. **Unlocked `>60 FPS` Without Breaking Gameplay Physics:** Disables `UseVsync=False` (eliminates `144->72->48` drops), zeroes `MinSmoothedFrameRate=0`, and provides `90 FPS` / `120 FPS` / `<=144 Hz` physics-safe caps so Batman's cape never flickers wildly and grapple-boosts/vents don't desync.
+4. **Mouse Smoothing, Catwoman Quickfire Disarm & Controller Spin:** Disables `bEnableMouseSmoothing=false` in `BmInput.ini`, inserts Catwoman's missing keyboard `CI_QuickWhip` bind strictly inside `[Engine.PlayerInput]` of `UserInput.ini`, detects virtual/extra HID controllers (`vJoy`/`ViGEm`), and provides `AllowJoystickInput=0/1` toggle in **`[7]`**.
+5. **Original Steam Shortcut Launch + Real Fast-Boot:** Patches Steam `localconfig.vdf` so your original Steam Desktop icon boots `BatmanAC.exe` directly (zero 2nd `.exe` or duplicate shortcut), renames ONLY the 5 unskippable startup splash files in `BmGame\Movies\` (`Startup.swf`, `StartupNV.swf`, `Startup_original.swf`, `bac_logo.usm`, `bac_logo_fra.usm` -> `*.bak`), keeps all story cutscenes intact, and restores everything cleanly via `2-Restore Original Settings.bat`.
+6. **Boss Softlock Save Protection, Wwise Audio, Calendar Man & `BmGame.upk` Guard:** Automatically snapshots **active Steam `userdata\...\200260\remote\` saves + `Documents\SaveData`** (`[9]` Softlock Recovery), includes Calendar Man (`2012/2013` offline holiday dates) & Wwise `48 kHz` audio crackle guide (`[8]`), and guards modded `BmGame.upk` files such as *Faster Gliding* (`[6]`).
 
 ---
 
@@ -79,7 +79,7 @@ To undo everything completely at any time, double-click **`2-Restore Original Se
 
 ## Sharing This Fix Pack Publicly
 
-Before zipping `arkham_city_fixes\` for others, run `1-Click Apply Arkham City Fixes.bat` and choose **`[9] Clean Personal Backups/Reports Before Sharing Publicly`** so only clean universal files remain:
+Before zipping `arkham_city_fixes\` for others, run `1-Click Apply Arkham City Fixes.bat` and choose **`[C] Clean Personal Backups/Reports Before Sharing Publicly`** so only clean universal files remain:
 * `1-Click Apply Arkham City Fixes.bat`
 * `2-Restore Original Settings.bat`
 * `3-Apply Windows Stability Tweaks (Admin).bat`

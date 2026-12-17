@@ -16,7 +16,7 @@ param(
     [string]$Mode = 'Menu',
     [ValidateSet('Auto', 'DX11_CrashProof_Smooth', 'DX11_Balanced_Tessellation', 'DX11_MaxSmooth_RTX', 'DX9_UltraStable_Smooth', 'Balanced4GB_DX9', 'MinSpec_DX9')]
     [string]$Preset = 'Auto',
-    [ValidateSet('Auto', 'MonitorUnlocked', 'Uncapped', 'Cap60', 'Cap120', 'Cap144')]
+    [ValidateSet('Auto', 'MonitorUnlocked', 'Uncapped', 'Cap60', 'Cap90', 'Cap120', 'Cap144')]
     [string]$FpsMode = 'Auto',
     [string]$GamePath = '',
     [switch]$CreateDesktopShortcuts,
@@ -24,6 +24,8 @@ param(
     [switch]$InstallShaderFix,
     [switch]$DisableMouseSmoothing = $true,
     [switch]$FastBoot = $true,
+    [switch]$PatchSteamLaunch = $true,
+    [switch]$SkipCatwomanFix,
     [switch]$NoPause
 )
 
@@ -191,11 +193,27 @@ function Get-HardwareProfile {
     try { $mpoVal = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\Dwm" -Name OverlayTestMode -ErrorAction SilentlyContinue).OverlayTestMode } catch {}
 
     $cfgExe = 'Default (System ON)'; $cfgLauncher = 'Default (System ON)'
+    $aslrExe = 'Default (System)'
     try {
-        $v1 = (Get-ProcessMitigation -Name "BatmanAC.exe" -ErrorAction SilentlyContinue).CFG.Enable
-        if ($v1 -and $v1 -ne 'NOTSET') { $cfgExe = [string]$v1 }
-        $v2 = (Get-ProcessMitigation -Name "BmLauncher.exe" -ErrorAction SilentlyContinue).CFG.Enable
-        if ($v2 -and $v2 -ne 'NOTSET') { $cfgLauncher = [string]$v2 }
+        $m1 = Get-ProcessMitigation -Name "BatmanAC.exe" -ErrorAction SilentlyContinue
+        if ($m1) {
+            if ($m1.CFG.Enable -and $m1.CFG.Enable -ne 'NOTSET') { $cfgExe = [string]$m1.CFG.Enable }
+            if ($m1.ASLR.ForceRelocateImages -and $m1.ASLR.ForceRelocateImages -ne 'NOTSET') { $aslrExe = [string]$m1.ASLR.ForceRelocateImages }
+        }
+        $m2 = Get-ProcessMitigation -Name "BmLauncher.exe" -ErrorAction SilentlyContinue
+        if ($m2 -and $m2.CFG.Enable -and $m2.CFG.Enable -ne 'NOTSET') { $cfgLauncher = [string]$m2.CFG.Enable }
+    } catch {}
+
+    $virtualPads = @()
+    $hidPadCount = 0
+    try {
+        $pads = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -match 'vJoy|ViGEm|Synthetic Gamepad|HID-compliant game controller'
+        }
+        foreach ($p in $pads) {
+            if ($p.Name -match 'vJoy|ViGEm|Synthetic Gamepad') { $virtualPads += [string]$p.Name }
+            if ($p.Name -match 'HID-compliant game controller|Synthetic Gamepad') { $hidPadCount++ }
+        }
     } catch {}
 
     $physxVer = 'Not Installed'
@@ -244,7 +262,10 @@ function Get-HardwareProfile {
         ScreenHz        = $screen.Hz
         MpoDisabled     = ($mpoVal -eq 5)
         CfgExeState     = $cfgExe
+        AslrExeState    = $aslrExe
         CfgLauncherState= $cfgLauncher
+        VirtualGamepads = @($virtualPads | Select-Object -Unique)
+        HidPadCount     = $hidPadCount
         PhysXVersion    = $physxVer
         DxJune2010Ready = $dxJune2010
         VcX86Ready      = $vcX86Ready
@@ -346,11 +367,22 @@ function Select-ArkhamInstallPathInteractive {
 }
 
 function Get-SteamLaunchOptionStatus {
-    $result = [PSCustomObject]@{ Found = $false; SteamRunning = ($null -ne (Get-Process steam -ErrorAction SilentlyContinue)); LaunchOptions = '' }
+    $result = [PSCustomObject]@{
+        Found         = $false
+        SteamRunning  = ($null -ne (Get-Process steam -ErrorAction SilentlyContinue))
+        SteamExe      = ''
+        SteamPath     = ''
+        LaunchOptions = ''
+        VdfPaths      = @()
+    }
     try {
-        $steamPath = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
+        $steamReg = Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue
+        $steamPath = $steamReg.SteamPath
+        if ($steamReg.SteamExe) { $result.SteamExe = ([string]$steamReg.SteamExe -replace '/', '\') }
         if (-not $steamPath) { return $result }
-        $userdata = Join-Path ($steamPath -replace '/', '\') 'userdata'
+        $steamPath = ($steamPath -replace '/', '\')
+        $result.SteamPath = $steamPath
+        $userdata = Join-Path $steamPath 'userdata'
         if (-not (Test-Path $userdata)) { return $result }
         foreach ($vdf in (Get-ChildItem $userdata -Filter 'localconfig.vdf' -Recurse -ErrorAction SilentlyContinue)) {
             $raw = Get-Content $vdf.FullName -Raw -ErrorAction SilentlyContinue
@@ -361,12 +393,155 @@ function Get-SteamLaunchOptionStatus {
                     if ($raw[$i] -eq '{') { $depth++ }
                     elseif ($raw[$i] -eq '}') { $depth--; if ($depth -eq 0) { $blk = $raw.Substring($start, $i - $start); break } }
                 }
-                $result.Found = $true
-                if ($blk -match '"LaunchOptions"\s+"([^"]*)"') { $result.LaunchOptions = $Matches[1] }
+                if ($blk) {
+                    $result.Found = $true
+                    $result.VdfPaths += $vdf.FullName
+                    if ($blk -match '"LaunchOptions"\s+"((?:\\.|[^"\\])*)"') {
+                        $result.LaunchOptions = ($Matches[1] -replace '\\"', '"' -replace '\\\\', '\')
+                    }
+                }
             }
         }
     } catch {}
     return $result
+}
+
+function Get-RecommendedSteamLaunchCommand {
+    param([string]$InstallDir, $Hw)
+    $batExe = Join-Path $InstallDir 'Binaries\Win32\BatmanAC.exe'
+    if ($Hw.IsHybridCpu -and $Hw.PCoreMask -gt 0) {
+        $hexMask = [Convert]::ToString([int64]$Hw.PCoreMask, 16).ToUpper()
+        return "cmd /c start `"`" /b /wait /affinity $hexMask `"$batExe`" & rem %command%"
+    }
+    return "cmd /c start `"`" /b /wait `"$batExe`" & rem %command%"
+}
+
+function Remove-DuplicateDesktopShortcuts {
+    $removed = @()
+    try {
+        $desktop = [Environment]::GetFolderPath('Desktop')
+        foreach ($name in @('Batman Arkham City (Optimized).lnk')) {
+            $p = Join-Path $desktop $name
+            if (Test-Path -LiteralPath $p) {
+                Remove-Item -LiteralPath $p -Force -ErrorAction Stop
+                $removed += $name
+            }
+        }
+    } catch {}
+    return $removed
+}
+
+function Update-VdfStringKeyInBlock {
+    param([string]$Block, [string]$Key, [string]$EscapedValue)
+    $pat = "(?m)^([ \t]*`"" + [regex]::Escape($Key) + "`"[ \t]+`")((?:\\.|[^`"\\])*)(`")"
+    $m = [regex]::Match($Block, $pat)
+    if ($m.Success) {
+        return $Block.Substring(0, $m.Groups[2].Index) + $EscapedValue + $Block.Substring($m.Groups[2].Index + $m.Groups[2].Length)
+    }
+    $nl = if ($Block -match "`r`n") { "`r`n" } else { "`n" }
+    $indent = "`t`t`t`t`t`t"
+    if ($Block -match "(?m)^([ \t]+)`"[A-Za-z0-9_]+`"[ \t]+`"") { $indent = $Matches[1] }
+    $trimmedEnd = $Block.TrimEnd("`r", "`n", "`t", " ")
+    return $trimmedEnd + $nl + $indent + "`"$Key`"`t`t`"$EscapedValue`"$nl`t`t`t`t`t"
+}
+
+function Set-SteamLocalConfigLaunch {
+    param(
+        [string[]]$VdfPaths,
+        [string]$LaunchOptionsVal,
+        [bool]$RestoreMode
+    )
+    if (-not $VdfPaths -or $VdfPaths.Count -eq 0) { return $false }
+    if ($null -ne (Get-Process steam -ErrorAction SilentlyContinue)) { return $false }
+
+    New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
+    $updatedAny = $false
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+    foreach ($vdf in ($VdfPaths | Select-Object -Unique)) {
+        if (-not (Test-Path $vdf)) { continue }
+        $raw = Get-Content $vdf -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if (-not $raw) { continue }
+
+        $m = [regex]::Match($raw, '"200260"\s*\{')
+        if (-not $m.Success) { continue }
+        $start = $m.Index + $m.Length
+        $depth = 1; $end = -1
+        for ($i = $start; $i -lt $raw.Length; $i++) {
+            if ($raw[$i] -eq '{') { $depth++ }
+            elseif ($raw[$i] -eq '}') {
+                $depth--
+                if ($depth -eq 0) { $end = $i; break }
+            }
+        }
+        if ($end -le $start) { continue }
+
+        $origBlk = $raw.Substring($start, $end - $start)
+        $newBlk = $origBlk
+        if ($RestoreMode) {
+            $newBlk = Update-VdfStringKeyInBlock -Block $newBlk -Key 'LaunchOptions' -EscapedValue ''
+        } else {
+            $escaped = ($LaunchOptionsVal -replace '\\', '\\' -replace '"', '\"')
+            $newBlk = Update-VdfStringKeyInBlock -Block $newBlk -Key 'LaunchOptions' -EscapedValue $escaped
+        }
+
+        if ($newBlk -ne $origBlk) {
+            $newRaw = $raw.Substring(0, $start) + $newBlk + $raw.Substring($end)
+            $openCnt = ([regex]::Matches($newRaw, '\{')).Count
+            $closeCnt = ([regex]::Matches($newRaw, '\}')).Count
+            if ($openCnt -eq $closeCnt) {
+                $origVdfBak = Join-Path $BackupRoot 'localconfig.vdf.original_backup'
+                if (-not (Test-Path $origVdfBak)) { Copy-Item $vdf $origVdfBak -Force }
+                $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+                Copy-Item $vdf (Join-Path $BackupRoot "localconfig.vdf.$stamp.bak") -Force
+                [System.IO.File]::WriteAllText($vdf, $newRaw, $utf8NoBom)
+                $updatedAny = $true
+            }
+        }
+    }
+    return $updatedAny
+}
+
+function Invoke-SteamVdfPatchWithOptionalRestart {
+    param(
+        $SteamOpt,
+        [string]$LaunchOptionsVal,
+        [bool]$RestoreMode,
+        [bool]$Interactive
+    )
+    if (-not $SteamOpt -or -not $SteamOpt.Found -or $SteamOpt.VdfPaths.Count -eq 0) { return $false }
+
+    $restarted = $false
+    if ($SteamOpt.SteamRunning) {
+        if (-not $Interactive) { return $false }
+        $msg = if ($RestoreMode) {
+            "Steam is running. Close Steam briefly to clear Launch Options in localconfig.vdf, then reopen Steam? [Y/N] (Enter = Y)"
+        } else {
+            "Steam is running. Close Steam briefly so your ORIGINAL Steam Desktop icon launches BatmanAC.exe directly (zero 2nd .exe, P-Core pinned), then reopen Steam? [Y/N] (Enter = Y)"
+        }
+        $ans = Read-Host "`n$msg"
+        if ($ans -match '^[Nn]') { return $false }
+
+        $steamExe = $SteamOpt.SteamExe
+        if ($steamExe -and (Test-Path $steamExe)) {
+            Start-Process $steamExe -ArgumentList '-shutdown' -ErrorAction SilentlyContinue
+        }
+        for ($w = 0; $w -lt 20; $w++) {
+            Start-Sleep -Milliseconds 500
+            if ($null -eq (Get-Process steam -ErrorAction SilentlyContinue)) { break }
+        }
+        if ($null -ne (Get-Process steam -ErrorAction SilentlyContinue)) {
+            Write-Host "[!] Steam did not close cleanly within 10s. Leaving localconfig.vdf untouched." -ForegroundColor Yellow
+            return $false
+        }
+        $restarted = $true
+    }
+
+    $ok = Set-SteamLocalConfigLaunch -VdfPaths $SteamOpt.VdfPaths -LaunchOptionsVal $LaunchOptionsVal -RestoreMode:$RestoreMode
+    if ($restarted -and $SteamOpt.SteamExe -and (Test-Path $SteamOpt.SteamExe)) {
+        Start-Process $SteamOpt.SteamExe -ErrorAction SilentlyContinue
+    }
+    return $ok
 }
 
 function Get-DocumentsConfigDir {
@@ -646,8 +821,49 @@ function Backup-ConfigFiles {
 
     $saveSrc = Join-Path (Split-Path -Parent (Split-Path -Parent $DocCfgDir)) 'SaveData'
     $saveBak = Join-Path $BackupRoot 'SaveData_original'
-    if ((Test-Path $saveSrc) -and -not (Test-Path $saveBak)) {
+    $steamSaveRoots = @()
+    try {
+        $steamPath = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
+        if ($steamPath) {
+            $ud = Join-Path ($steamPath -replace '/', '\') 'userdata'
+            if (Test-Path $ud) {
+                $steamSaveRoots = @(Get-ChildItem $ud -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                    Join-Path $_.FullName '200260\remote'
+                } | Where-Object { Test-Path $_ })
+            }
+        }
+    } catch {}
+
+    if ((Test-Path $saveSrc) -and @(Get-ChildItem $saveSrc -File -Recurse -ErrorAction SilentlyContinue).Count -gt 0 -and -not (Test-Path $saveBak)) {
         Copy-Item $saveSrc $saveBak -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($sr in $steamSaveRoots) {
+        $idName = Split-Path (Split-Path (Split-Path $sr -Parent) -Parent) -Leaf
+        $origSteamSave = Join-Path $BackupRoot "SaveData_original\SteamRemote_$idName"
+        if (-not (Test-Path $origSteamSave)) {
+            New-Item -ItemType Directory -Force -Path $origSteamSave | Out-Null
+            Copy-Item (Join-Path $sr '*') $origSteamSave -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Rolling snapshot (keep newest 5 snapshots to protect against boss/autosave softlocks)
+    $snapDir = Join-Path $BackupRoot "SaveData_snapshots\$stamp"
+    $copiedSave = $false
+    if ((Test-Path $saveSrc) -and @(Get-ChildItem $saveSrc -File -Recurse -ErrorAction SilentlyContinue).Count -gt 0) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $snapDir 'DocumentsSaveData') | Out-Null
+        Copy-Item (Join-Path $saveSrc '*') (Join-Path $snapDir 'DocumentsSaveData') -Recurse -Force -ErrorAction SilentlyContinue
+        $copiedSave = $true
+    }
+    foreach ($sr in $steamSaveRoots) {
+        $idName = Split-Path (Split-Path (Split-Path $sr -Parent) -Parent) -Leaf
+        $dstSub = Join-Path $snapDir "SteamRemote_$idName"
+        New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+        Copy-Item (Join-Path $sr '*') $dstSub -Recurse -Force -ErrorAction SilentlyContinue
+        $copiedSave = $true
+    }
+    if ($copiedSave) {
+        $snapRoot = Join-Path $BackupRoot 'SaveData_snapshots'
+        Get-ChildItem $snapRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -Skip 5 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
     return $lastSnap
 }
@@ -676,8 +892,11 @@ function Get-FpsConfig {
         'Cap60' {
             return [PSCustomObject]@{ Mode = 'Cap60'; Smooth = 'TRUE'; Min = '0'; Max = '62'; Label = '60 FPS (Cool Temps / Alt+Z Recording)' }
         }
+        'Cap90' {
+            return [PSCustomObject]@{ Mode = 'Cap90'; Smooth = 'TRUE'; Min = '0'; Max = '92'; Label = '90 FPS (Zero-Glitch Physics Sweet-Spot >60 FPS)' }
+        }
         'Cap120' {
-            return [PSCustomObject]@{ Mode = 'Cap120'; Smooth = 'TRUE'; Min = '0'; Max = '122'; Label = '120 FPS (Unlocked Smooth)' }
+            return [PSCustomObject]@{ Mode = 'Cap120'; Smooth = 'TRUE'; Min = '0'; Max = '122'; Label = '120 FPS (Unlocked Physics-Safe Smooth)' }
         }
         'Cap144' {
             return [PSCustomObject]@{ Mode = 'Cap144'; Smooth = 'TRUE'; Min = '0'; Max = '146'; Label = '144 FPS (Physics-Safe High Refresh)' }
@@ -1128,7 +1347,11 @@ function Invoke-UpkModManager {
 }
 
 function Invoke-CatwomanQuickfireFix {
-    param([string]$DocCfgDir)
+    param(
+        [string]$DocCfgDir,
+        [string]$DefaultKey = '',
+        [switch]$QuietIfMissingInteractive
+    )
     $uiPath = Join-Path $DocCfgDir 'UserInput.ini'
     if (-not (Test-Path $uiPath)) { Write-Host "[!] UserInput.ini not found." -ForegroundColor Yellow; return }
     $info = Read-FileWithEncoding -Path $uiPath
@@ -1136,17 +1359,122 @@ function Invoke-CatwomanQuickfireFix {
         Write-Host "[OK] Catwoman Quickfire Disarm (CI_QuickWhip) bind already exists in UserInput.ini." -ForegroundColor Green
         return
     }
-    $key = Read-Host "Enter key to bind Catwoman Quickfire Disarm (e.g. F, 6, MiddleMouseButton, or Enter for F)"
+    $key = $DefaultKey
+    if ([string]::IsNullOrWhiteSpace($key)) {
+        $key = Read-Host "Enter key to bind Catwoman Quickfire Disarm (e.g. F, Tilde, MiddleMouseButton, or Enter for F)"
+    }
     if ([string]::IsNullOrWhiteSpace($key)) { $key = 'F' }
     $key = $key.Trim()
     $newLine = ".Bindings=(Name=`"$key`",Command=`"HoldToZoom | QuickGadgetY`", Shift=false, Control=false, Alt=false, bIgnoreShift=false, bIgnoreCtrl=false, bIgnoreAlt=false):META:COM_QUICK_GADGET1,1,-1,-1,`"`",false,true,CI_QuickWhip"
     $item = Get-Item $uiPath; if ($item.IsReadOnly) { $item.IsReadOnly = $false }
+
+    # Insert strictly inside [Engine.PlayerInput] so UE3 never skips the bind if trailing sections exist
     $out = New-Object System.Collections.Generic.List[string]
-    foreach ($l in $info.Lines) { $out.Add($l) }
-    $out.Add("; Added by Arkham City Universal Fix Pack (Catwoman Quickfire Disarm fix)")
-    $out.Add($newLine)
+    $inPlayerInput = $false
+    $inserted = $false
+    foreach ($l in $info.Lines) {
+        $tr = $l.Trim()
+        if ($tr -match '^\[([^\]]+)\]$') {
+            if ($inPlayerInput -and -not $inserted) {
+                while ($out.Count -gt 0 -and [string]::IsNullOrWhiteSpace($out[$out.Count - 1])) {
+                    $out.RemoveAt($out.Count - 1)
+                }
+                $out.Add("; Added by Arkham City Universal Fix Pack (Catwoman Quickfire Disarm fix)")
+                $out.Add($newLine)
+                $out.Add("")
+                $inserted = $true
+            }
+            $inPlayerInput = ($Matches[1] -eq 'Engine.PlayerInput')
+        }
+        $out.Add($l)
+    }
+    if (-not $inserted) {
+        $out.Add("; Added by Arkham City Universal Fix Pack (Catwoman Quickfire Disarm fix)")
+        $out.Add($newLine)
+    }
     [System.IO.File]::WriteAllText($uiPath, ($out -join "`r`n"), $info.Encoding)
-    Write-Host "[OK] Added Catwoman Quickfire Disarm bound to '$key' in UserInput.ini!" -ForegroundColor Green
+    Write-Host "[OK] Added Catwoman Quickfire Disarm bound to '$key' inside [Engine.PlayerInput] (UserInput.ini)!" -ForegroundColor Green
+}
+
+function Set-JoystickInputSetting {
+    param([string]$DocCfgDir, [ValidateSet('0', '1')][string]$Value)
+    $bmPath = Join-Path $DocCfgDir 'BmEngine.ini'
+    if (-not (Test-Path $bmPath)) { return }
+    $wasRo = (Get-Item $bmPath).IsReadOnly
+    Set-IniValuesBySection -Path $bmPath -SectionUpdates @{ 'WinDrv.WindowsClient' = [ordered]@{ AllowJoystickInput = $Value } } -SetReadOnly:$wasRo
+    Write-Host "[OK] Set AllowJoystickInput=$Value in BmEngine.ini." -ForegroundColor Green
+}
+
+function Show-GameplayBugsAndCalendarManGuide {
+    Write-Banner "Gameplay Softlocks, Audio & Calendar Man Fix Guide"
+    Write-Host "1. High-FPS Cape / Glide / Vent Softlocks:" -ForegroundColor Cyan
+    Write-Host "   - Caps above 120-144 FPS can break cape cloth, glide dive momentum, and"
+    Write-Host "     vent/elevator collisions (Wonder Tower / Solomon Grundy). Use 90/120 FPS."
+    Write-Host "2. Boss / Mission Softlocks (Grundy / Penguin / Wonder Tower / Mad Hatter):" -ForegroundColor Cyan
+    Write-Host "   - Pause -> Restart Checkpoint immediately if triggers freeze; avoid saving"
+    Write-Host "     during void falls. Use Option [9] in this toolkit to restore SaveData backups."
+    Write-Host "3. Wwise Audio Crackle:" -ForegroundColor Cyan
+    Write-Host "   - Arkham City uses Wwise 2011; high Windows output formats (>96 kHz) crackle."
+    Write-Host "   - Windows Sound -> Speakers -> Properties -> Advanced -> 24-bit, 48000 Hz."
+    Write-Host "4. Controller Phantom Camera Spin:" -ForegroundColor Cyan
+    Write-Host "   - Virtual HID drivers (vJoy / ViGEm / Synthetic Gamepad) spin the camera."
+    Write-Host "   - Disable unused Virtual HID devices in Device Manager, or toggle Steam Input,"
+    Write-Host "     or use Menu Option [7] to set AllowJoystickInput=0 (Mouse+Keyboard only)."
+    Write-Host "5. Calendar Man ('Storyteller' Achievement) 10-Year Date Bug (Post-2021):" -ForegroundColor Cyan
+    Write-Host "   - Floating holidays break past 2021. Go offline, set Windows Year to 2012/2013,"
+    Write-Host "     load into Courthouse Basement, talk on each date & exit building to save:"
+    Write-Host "     * Jan 1  (New Year)     | Feb 14 (Valentine)   | Mar 17 (St. Patrick)"
+    Write-Host "     * Apr 1  (April Fools)  | May 13 2012 (Mother) | Jun 17 2012 (Father)"
+    Write-Host "     * Jul 4  (Independence) | Aug 16 (St. Roch)    | Sep 3 2012 (Labor Day)"
+    Write-Host "     * Oct 31 (Halloween)    | Nov 22 2012 (Thanksgiving) | Dec 25 (Christmas)"
+}
+
+function Invoke-SaveBackupManager {
+    param([string]$DocCfgDir)
+    Write-Banner "SaveData Backup & Softlock Recovery Manager"
+    $snapRoot = Join-Path $BackupRoot 'SaveData_snapshots'
+    $origBak = Join-Path $BackupRoot 'SaveData_original'
+    New-Item -ItemType Directory -Force -Path $snapRoot | Out-Null
+
+    Write-Host "Protects both Steam Cloud saves (userdata\...\200260\remote) and Documents\SaveData." -ForegroundColor Gray
+    Write-Host "  [1] Create fresh timestamped SaveData snapshot right now"
+    Write-Host "  [2] Restore a previous SaveData snapshot (undo boss/autosave softlock)"
+    Write-Host "  [0] Back"
+    $ans = Read-Host "`nSelect [1-2, 0]"
+    if ($ans -eq '1') {
+        Backup-ConfigFiles -DocCfgDir $DocCfgDir | Out-Null
+        Write-Host "[OK] Saved fresh config + SaveData snapshot under backups\SaveData_snapshots\" -ForegroundColor Green
+    } elseif ($ans -eq '2') {
+        $choices = @()
+        if (Test-Path $origBak) { $choices += Get-Item $origBak }
+        if (Test-Path $snapRoot) { $choices += @(Get-ChildItem $snapRoot -Directory | Sort-Object Name -Descending) }
+        if ($choices.Count -eq 0) { Write-Host "[!] No SaveData backups found yet." -ForegroundColor Yellow; return }
+        for ($i = 0; $i -lt $choices.Count; $i++) {
+            Write-Host ("  [{0}] {1}" -f ($i + 1), $choices[$i].Name)
+        }
+        $pick = Read-Host "Pick snapshot number to restore (or Enter to cancel)"
+        if ([int]::TryParse($pick, [ref]$null)) {
+            $idx = [int]$pick - 1
+            if ($idx -ge 0 -and $idx -lt $choices.Count) {
+                $chosenDir = $choices[$idx].FullName
+                $confirm = Read-Host "Overwrite current active save files from '$($choices[$idx].Name)'? [Y/N]"
+                if ($confirm -match '^[Yy]') {
+                    $steamPath = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
+                    foreach ($sub in (Get-ChildItem $chosenDir -Directory)) {
+                        if ($sub.Name -match '^SteamRemote_(.+)$' -and $steamPath) {
+                            $dst = Join-Path ($steamPath -replace '/', '\') "userdata\$($Matches[1])\200260\remote"
+                            if (Test-Path $dst) { Copy-Item (Join-Path $sub.FullName '*') $dst -Recurse -Force }
+                        } elseif ($sub.Name -eq 'DocumentsSaveData') {
+                            $docSave = Join-Path (Split-Path -Parent (Split-Path -Parent $DocCfgDir)) 'SaveData'
+                            New-Item -ItemType Directory -Force -Path $docSave | Out-Null
+                            Copy-Item (Join-Path $sub.FullName '*') $docSave -Recurse -Force
+                        }
+                    }
+                    Write-Host "[OK] Restored SaveData from '$($choices[$idx].Name)'!" -ForegroundColor Green
+                }
+            }
+        }
+    }
 }
 
 function New-OptimizedLaunchers {
@@ -1313,11 +1641,12 @@ function Write-DiagnosticReport {
     if ($Audit.UpkStatus -match 'Modded') {
         $warnings += "[i] BmGame.upk is modded ($($Audit.UpkCurSize) bytes). Backed up safely to backups\BmGame.upk.pre_toolkit.bak; do NOT run raw mod Installer.bat scripts without backing up."
     }
-    if ($Hw.IsHybridCpu) {
-        $warnings += "[i] Hybrid CPU ($($Hw.CpuName)): Launch via 'launchers\' or Desktop shortcut to pin BatmanAC.exe to Performance cores (Mask $($Hw.PCoreMask)) and skip BmLauncher.exe."
+    $recSteamCmd = Get-RecommendedSteamLaunchCommand -InstallDir $InstallDir -Hw $Hw
+    if ($SteamOpt.Found -and $SteamOpt.LaunchOptions -ne $recSteamCmd) {
+        $warnings += "[i] Original Steam Shortcut Setup: Set Steam Launch Options to -> $recSteamCmd"
     }
-    if ($SteamOpt.Found -and $SteamOpt.LaunchOptions -notmatch '-nolauncher') {
-        $warnings += "[i] Optional Steam Tip: Add '-nolauncher' to Steam Launch Options to bypass the Steam popup when clicking Play directly in Steam."
+    if ($Hw.VirtualGamepads.Count -gt 0 -or $Hw.HidPadCount -gt 1) {
+        $warnings += "[i] Virtual/Multiple Gamepad HID detected ($($Hw.VirtualGamepads -join ', ')): if camera spins nonstop, disable unused HID gamepads in Device Manager or use Menu [7] AllowJoystickInput=0 (KBM-only)."
     }
 
     $dxvkSummary = if ($Audit.DxvkDlls.Count -gt 0) { ($Audit.DxvkDlls -join ', ') } else { 'Not Installed (Pure Native D3D)' }
@@ -1343,14 +1672,16 @@ GPUs:
 $gpuLines
 
 RUNTIMES & WINDOWS STABILITY:
-  Control Flow Guard (BatmanAC)  : $($Hw.CfgExeState) (Recommended: False/Disabled via script #3)
-  Control Flow Guard (Launcher)  : $($Hw.CfgLauncherState) (Recommended: False/Disabled via script #3)
+  Control Flow Guard (BatmanAC)  : $($Hw.CfgExeState) | Mandatory ASLR: $($Hw.AslrExeState) (Recommended: OFF via script #3)
+  Control Flow Guard (Launcher)  : $($Hw.CfgLauncherState) (Recommended: OFF via script #3)
   Windows MPO Disabled           : $($Hw.MpoDisabled) (OverlayTestMode=5)
   Fullscreen Optimizations Bypass: $($Audit.FsoDisabled)
+  Steam Original Icon Launch Opt : $(if ($SteamOpt.Found) { if ($SteamOpt.LaunchOptions) { $SteamOpt.LaunchOptions } else { 'Default (BmLauncher.exe)' } } else { 'Non-Steam / N/A' })
   DirectX June 2010 (x86)        : $($Hw.DxJune2010Ready)
   Visual C++ x86 Runtimes        : $($Hw.VcX86Ready)
   NVIDIA PhysX Installed         : $($Hw.PhysXVersion)
   .NET Framework 3.5             : $($Hw.DotNet35Ready)
+  Virtual/Extra HID Gamepads     : $(if ($Hw.VirtualGamepads.Count -gt 0) { $Hw.VirtualGamepads -join ', ' } else { "None ($($Hw.HidPadCount) HID pad)" })
 
 GAME & MOD HEALTH:
   DX11 Shader Cache (SM5)        : $($Audit.Sm5Status)
@@ -1371,9 +1702,10 @@ GPU DRIVER & OVERLAY CHECKLIST:
      - Anisotropic Filtering: 16x.
      - Power Management: Prefer Maximum Performance (plugged into AC).
   2. NVIDIA Surround, PhysX -> PhysX Processor: Select your RTX/GTX GPU (leave PhysX Off in-game on RTX 50-series / AMD / Intel).
-  3. Overlays & Controllers: Never stack Steam Overlay + NVIDIA Overlay + RTSS together; if DXVK is enabled, disable RTSS/Afterburner. If controller stutters occur, disable Steam Input for Arkham City and unplug virtual/unused USB HID devices.
-  4. Why No DLSS in Arkham City: BatmanAC.exe is a 32-bit DX9/DX11 engine without motion vectors, and NVIDIA DLSS is 64-bit only. On 6GB+ GPUs it already has plenty of VRAM headroom; on <2GB Min-Spec GPUs, MinSpec_DX9 uses safe DX9 ScreenPercentage=75% + stripped effects.
-  5. Steam Achievements: 100% SAFE (INI fixes, P-core affinity, and shader/DXVK wrappers do not disable achievements).
+  3. Overlays & Audio / Controllers: Never stack Steam Overlay + NVIDIA Overlay + RTSS together; if DXVK is enabled, disable RTSS/Afterburner. If audio crackles, set Windows sound to 24-bit 48000 Hz. If camera spins nonstop, toggle Steam Input or disable unused Virtual HID devices.
+  4. Gameplay Bugs Included in Toolkit: 90/120 FPS physics-safe caps prevent cape flicker & grapple/vent softlocks; Catwoman CI_QuickWhip fix restores Quickfire Disarm; rolling SaveData snapshots protect against boss autosave traps; see Menu [8] for Calendar Man offline 2012/2013 achievement dates.
+  5. Why No DLSS in Arkham City: BatmanAC.exe is a 32-bit DX9/DX11 engine without motion vectors, and NVIDIA DLSS is 64-bit only. On 6GB+ GPUs it already has plenty of VRAM headroom; on <2GB Min-Spec GPUs, MinSpec_DX9 uses safe DX9 ScreenPercentage=75% + stripped effects.
+  6. Steam Achievements: 100% SAFE (INI fixes, %command% Launch Options, P-core affinity, and shader/DXVK wrappers do not disable achievements).
 ====================================================================
 "@
     [System.IO.File]::WriteAllText($ReportPath, $report, (New-Object System.Text.UTF8Encoding($false)))
@@ -1406,9 +1738,20 @@ function Invoke-Restore {
         Write-Host "[OK] Cleared Fullscreen Optimizations override." -ForegroundColor Green
     }
 
-    $desktop = [Environment]::GetFolderPath('Desktop')
-    $lnk = Join-Path $desktop 'Batman Arkham City (Optimized).lnk'
-    if (Test-Path $lnk) { Remove-Item $lnk -Force; Write-Host "[OK] Removed desktop shortcut." -ForegroundColor Green }
+    $removedLinks = Remove-DuplicateDesktopShortcuts
+    if ($removedLinks.Count -gt 0) {
+        Write-Host "[OK] Removed duplicate desktop shortcut(s)." -ForegroundColor Green
+    }
+
+    $steamOpt = Get-SteamLaunchOptionStatus
+    if ($steamOpt.Found -and ($steamOpt.LaunchOptions -match 'BatmanAC\.exe|affinity|-nolauncher')) {
+        $clearedSteam = Invoke-SteamVdfPatchWithOptionalRestart -SteamOpt $steamOpt -LaunchOptionsVal '' -RestoreMode $true -Interactive (-not $NoPause)
+        if ($clearedSteam) {
+            Write-Host "[OK] Restored default Steam Launch Options (localconfig.vdf)." -ForegroundColor Green
+        } elseif ($steamOpt.SteamRunning) {
+            Write-Host "[i] Close Steam and remove Launch Options in Steam -> Properties -> General to finish reverting Steam shortcut." -ForegroundColor Yellow
+        }
+    }
 }
 
 function Invoke-CleanForPublicShare {
@@ -1451,18 +1794,19 @@ if ($Mode -eq 'Menu') {
     Write-Host "All-Spec Support: RTX 20/30/40/50, GTX, AMD Radeon RX, Intel Arc, Min-Spec iGPU," -ForegroundColor Gray
     Write-Host "Intel i5/i7/i9/Core Ultra & AMD Ryzen 5/7/9 | Unlocked >60 FPS & DX11 Crash Fixes" -ForegroundColor Gray
     Write-Host ""
-    Write-Host "  [1] Apply Universal Crash-Proof Performance Fixes (Recommended)" -ForegroundColor White
+    Write-Host "  [1] Apply Universal Crash-Proof Fixes (Steam Shortcut, Shaders, Fast-Boot & Gameplay)" -ForegroundColor White
     Write-Host "  [2] Apply Windows Stability Tweaks Only (CFG/ASLR Off + MPO - Admin UAC)"
-    Write-Host "  [3] Restore All Original Settings & Uninstall Wrappers"
+    Write-Host "  [3] Restore All Original Settings, Steam Launch Options & Uninstall Wrappers"
     Write-Host "  [4] Install/Restore DX11 Lighting Shader Fix (GlobalShaderCache-PC-D3D-SM5)"
     Write-Host "  [5] Optional DXVK Manager (D3D11/D3D9 -> Vulkan for AMD / Intel Arc / Stutter)"
     Write-Host "  [6] BmGame.upk / Faster Gliding Mod Guard & Installer"
-    Write-Host "  [7] Fix Catwoman Quickfire Disarm Missing Keybind (UserInput.ini)"
-    Write-Host "  [8] Repair Missing DirectX June 2010 / VC++ x86 Runtimes (from Game Setup)"
-    Write-Host "  [9] Clean Personal Backups/Reports Before Sharing Publicly"
+    Write-Host "  [7] Input & Controller Fixes (Catwoman Quickfire Disarm + Camera Spin Fix)"
+    Write-Host "  [8] Open Stock Settings Launcher (BmLauncher) / Calendar Man Guide / Runtimes"
+    Write-Host "  [9] Backup / Restore SaveData Snapshot (Softlock & Autosave Protection)"
+    Write-Host "  [C] Clean Personal Backups/Reports Before Sharing Publicly"
     Write-Host "  [0] Exit"
-    $topChoice = Read-Host "`nSelect [1-9, 0]"
-    switch ($topChoice) {
+    $topChoice = Read-Host "`nSelect [1-9, C, 0]"
+    switch ($topChoice.ToUpper()) {
         '2' {
             $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
             Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`""
@@ -1500,21 +1844,44 @@ if ($Mode -eq 'Menu') {
         }
         '7' {
             Backup-ConfigFiles -DocCfgDir $docCfgDir | Out-Null
-            Invoke-CatwomanQuickfireFix -DocCfgDir $docCfgDir
+            Write-Host "`n  [1] Fix Catwoman Quickfire Disarm Missing Keybind (UserInput.ini)"
+            Write-Host "  [2] Disable Joystick Polling (Fix Phantom Camera Spin - Mouse+KB Only)"
+            Write-Host "  [3] Re-Enable Controller / Joystick Polling (Default AllowJoystickInput=1)"
+            $inChoice = Read-Host "Choose [1-3]"
+            if ($inChoice -eq '1') { Invoke-CatwomanQuickfireFix -DocCfgDir $docCfgDir }
+            elseif ($inChoice -eq '2') { Set-JoystickInputSetting -DocCfgDir $docCfgDir -Value '0' }
+            elseif ($inChoice -eq '3') { Set-JoystickInputSetting -DocCfgDir $docCfgDir -Value '1' }
             if (-not $NoPause) { Read-Host "Press Enter to exit" }
             exit 0
         }
         '8' {
             $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
-            $dxSetup = Join-Path $installDir 'Setup\DxRedist\DXSetup.exe'
-            $vcSetup = Join-Path $installDir 'Setup\VCRedist_x86.exe'
-            if (Test-Path $dxSetup) { Write-Host "Running DirectX Redist..." -ForegroundColor Cyan; Start-Process $dxSetup -ArgumentList '/silent' -Wait }
-            if (Test-Path $vcSetup) { Write-Host "Running VC++ x86 Redist..." -ForegroundColor Cyan; Start-Process $vcSetup -ArgumentList '/Q:A' -Wait }
-            Write-Host "[OK] Runtime check complete." -ForegroundColor Green
+            Write-Host "`n  [1] Open Stock BmLauncher.exe Settings Window"
+            Write-Host "  [2] Show Gameplay Softlock, Audio Crackle & Calendar Man Achievement Guide"
+            Write-Host "  [3] Repair Missing DirectX June 2010 / VC++ x86 Runtimes (from Game Setup)"
+            $tChoice = Read-Host "Choose [1-3]"
+            if ($tChoice -eq '1') {
+                $bmL = Join-Path $installDir 'Binaries\Win32\BmLauncher.exe'
+                if (Test-Path $bmL) { Start-Process $bmL -WorkingDirectory (Join-Path $installDir 'Binaries\Win32') }
+                else { Write-Host "[!] BmLauncher.exe not found." -ForegroundColor Yellow }
+            } elseif ($tChoice -eq '2') {
+                Show-GameplayBugsAndCalendarManGuide
+            } elseif ($tChoice -eq '3') {
+                $dxSetup = Join-Path $installDir 'Setup\DxRedist\DXSetup.exe'
+                $vcSetup = Join-Path $installDir 'Setup\VCRedist_x86.exe'
+                if (Test-Path $dxSetup) { Write-Host "Running DirectX Redist..." -ForegroundColor Cyan; Start-Process $dxSetup -ArgumentList '/silent' -Wait }
+                if (Test-Path $vcSetup) { Write-Host "Running VC++ x86 Redist..." -ForegroundColor Cyan; Start-Process $vcSetup -ArgumentList '/Q:A' -Wait }
+                Write-Host "[OK] Runtime check complete." -ForegroundColor Green
+            }
             if (-not $NoPause) { Read-Host "Press Enter to exit" }
             exit 0
         }
         '9' {
+            Invoke-SaveBackupManager -DocCfgDir $docCfgDir
+            if (-not $NoPause) { Read-Host "Press Enter to exit" }
+            exit 0
+        }
+        'C' {
             Invoke-CleanForPublicShare
             if (-not $NoPause) { Read-Host "Press Enter to exit" }
             exit 0
@@ -1564,6 +1931,9 @@ $chosenPreset = $Preset
 $chosenFps = $FpsMode
 $physxChoice = -1
 $useFastBoot = [bool]$FastBoot
+$fixCatwoman = -not [bool]$SkipCatwomanFix
+$catwomanKey = 'F'
+$patchSteamOpt = [bool]$PatchSteamLaunch
 if ($Mode -eq 'Menu') {
     $autoName = Get-RecommendedPresetName -Hw $hw
     $autoMeta = Get-PresetMeta -PresetName $autoName -Hw $hw -FpsMode 'Auto'
@@ -1597,15 +1967,17 @@ if ($Mode -eq 'Menu') {
     }
 
     Write-Host "`nChoose Framerate Mode:" -ForegroundColor Cyan
-    Write-Host "  [1] Monitor-Matched Unlocked (Recommended: >60 FPS up to $($hw.ScreenHz)Hz / 144 FPS physics-safe)"
-    Write-Host "  [2] 120 FPS Smooth Unlocked"
-    Write-Host "  [3] Fully Uncapped (bSmoothFrameRate=FALSE - cap at 120-144 FPS in GPU driver)"
+    Write-Host "  [1] Monitor-Matched Physics-Safe (Recommended: >60 FPS up to $($hw.ScreenHz)Hz / 144 FPS cap)"
+    Write-Host "  [2] 90 FPS Zero-Glitch Sweet-Spot (Best stability >60 FPS; zero cape/glide/vent bugs)"
+    Write-Host "  [3] 120 FPS Smooth Unlocked"
     Write-Host "  [4] 60 FPS Cap (Coolest laptop temps & Alt+Z 60fps recording)"
-    $fpsPick = Read-Host "Select [1-4] (Enter = 1)"
+    Write-Host "  [5] Fully Uncapped (bSmoothFrameRate=FALSE - MUST cap <=120-144 FPS in GPU driver!)"
+    $fpsPick = Read-Host "Select [1-5] (Enter = 1)"
     $chosenFps = switch ($fpsPick) {
-        '2' { 'Cap120' }
-        '3' { 'Uncapped' }
+        '2' { 'Cap90' }
+        '3' { 'Cap120' }
         '4' { 'Cap60' }
+        '5' { 'Uncapped' }
         default { 'MonitorUnlocked' }
     }
 
@@ -1618,10 +1990,21 @@ if ($Mode -eq 'Menu') {
     $msAns = Read-Host "Disable Mouse Smoothing (smoother camera aim)? [Y/N] (Enter = Y)"
     $DisableMouseSmoothing = ($msAns -notmatch '^[Nn]')
 
+    $cwAns = Read-Host "Fix Catwoman Quickfire Disarm missing keyboard bind [CI_QuickWhip]? [Y/N] (Enter = Y)"
+    $fixCatwoman = ($cwAns -notmatch '^[Nn]')
+    if ($fixCatwoman) {
+        $kPick = Read-Host "Key for Catwoman Quickfire Disarm (Enter = F, or e.g. Tilde)"
+        if (-not [string]::IsNullOrWhiteSpace($kPick)) { $catwomanKey = $kPick.Trim() }
+    }
+
     $roAns = Read-Host "Lock BmEngine.ini Read-Only so stock BmLauncher never resets PoolSize=512? [Y/N] (Enter = Y)"
     $LockReadOnly = ($roAns -notmatch '^[Nn]')
-    $lnkAns = Read-Host "Create a second Desktop shortcut for P-Core Launcher? [Y/N] (Enter = N, keeps only Steam's icon; launchers\ still has P-Core .bat)"
-    $CreateDesktopShortcuts = ($lnkAns -match '^[Yy]')
+    if ($audit.StoreType -notmatch 'Steam') {
+        $lnkAns = Read-Host "Non-Steam build: create Desktop shortcut for P-Core Launcher? [Y/N] (Enter = Y)"
+        $CreateDesktopShortcuts = ($lnkAns -notmatch '^[Nn]')
+    } else {
+        $CreateDesktopShortcuts = $false
+    }
 } elseif ($chosenPreset -eq 'Auto') {
     $chosenPreset = Get-RecommendedPresetName -Hw $hw
 }
@@ -1637,8 +2020,25 @@ if ($DisableMouseSmoothing) {
     $inSections = @{ 'Engine.PlayerInput' = [ordered]@{ bEnableMouseSmoothing = 'false' } }
     Set-IniValuesBySection -Path (Join-Path $docCfgDir 'BmInput.ini') -SectionUpdates $inSections
 }
+if ($fixCatwoman) {
+    Invoke-CatwomanQuickfireFix -DocCfgDir $docCfgDir -DefaultKey $catwomanKey
+}
 Set-FullscreenOptimizationBypass -InstallDir $installDir
-New-OptimizedLaunchers -InstallDir $installDir -Hw $hw -DesktopShortcuts:$CreateDesktopShortcuts
+Remove-DuplicateDesktopShortcuts | Out-Null
+
+if ($audit.StoreType -match 'Steam' -and $patchSteamOpt -and $steamOpt.Found) {
+    $recSteamCmd = Get-RecommendedSteamLaunchCommand -InstallDir $installDir -Hw $hw
+    $steamApplied = Invoke-SteamVdfPatchWithOptionalRestart -SteamOpt $steamOpt -LaunchOptionsVal $recSteamCmd -RestoreMode $false -Interactive ($Mode -eq 'Menu' -and -not $NoPause)
+    if ($steamApplied) {
+        Write-Host "[OK] Applied direct BatmanAC.exe + P-Core launch directly to your ORIGINAL Steam Desktop icon / Play button!" -ForegroundColor Green
+        $steamOpt = Get-SteamLaunchOptionStatus
+    } elseif ($steamOpt.LaunchOptions -ne $recSteamCmd) {
+        Write-Host "[i] Paste this in Steam -> Properties -> General -> Launch Options to boot direct without a 2nd shortcut:" -ForegroundColor Yellow
+        Write-Host "    $recSteamCmd" -ForegroundColor Cyan
+    }
+} else {
+    New-OptimizedLaunchers -InstallDir $installDir -Hw $hw -DesktopShortcuts:$CreateDesktopShortcuts
+}
 
 if ($InstallShaderFix) {
     Install-Dx11ShaderFix -InstallDir $installDir
@@ -1652,9 +2052,13 @@ Write-DiagnosticReport -Hw $hw -InstallDir $installDir -DocCfgDir $docCfgDir -Au
 
 Write-Banner "Arkham City Fixes Applied Successfully"
 Write-Host "Preset Applied : $($meta.Description)" -ForegroundColor Green
-Write-Host "Updated Config : $docCfgDir\BmEngine.ini & UserEngine.ini" -ForegroundColor White
+Write-Host "Updated Config : $docCfgDir\BmEngine.ini, UserEngine.ini & UserInput.ini" -ForegroundColor White
 Write-Host "Backup Saved   : $backupFile" -ForegroundColor Gray
-Write-Host "Launchers Ready: $LaunchersDir" -ForegroundColor Gray
+if ($audit.StoreType -match 'Steam') {
+    Write-Host "Launch Method  : Original Steam Desktop Shortcut / Play Button (No 2nd .exe needed)" -ForegroundColor Green
+} else {
+    Write-Host "Launchers Ready: $LaunchersDir" -ForegroundColor Gray
+}
 Write-Host "Full Report    : $ReportPath" -ForegroundColor Cyan
 
 if ($Mode -eq 'Menu') {

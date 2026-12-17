@@ -6,33 +6,32 @@ Repo  : https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything
 Pack  : arkham_city_fixes (Universal 1-Click Fix Pack)
 
 --------------------------------------------------------------------------------
-PART 1: WHY THERE WERE TWO DESKTOP ICONS (.URL vs .LNK) & NO SECOND .EXE
+PART 1: ORIGINAL STEAM SHORTCUT ONLY (WHY NO 2ND .EXE & NO DUPLICATE DESKTOP ICON)
 --------------------------------------------------------------------------------
-1. "Batman Arkham City GOTY.url" (Original Steam Shortcut)
-   - Created by Steam. It points to: steam://rungameid/200260
-   - Clicking it asks Steam to launch BmLauncher.exe (the 2011 settings menu),
-     which then launches Binaries\Win32\BatmanAC.exe.
-   - Because BmLauncher.exe runs first, it can overwrite BmEngine.ini changes
-     (resetting PoolSize back to 512) and does not pin Intel hybrid CPUs
-     (P-cores vs E-cores).
+1. "Batman Arkham City GOTY.url" (Original Steam Desktop Shortcut -> AppID 200260)
+   - By default, Steam launches BmLauncher.exe (the 2011 .NET 3.5 settings menu),
+     which can reset custom BmEngine.ini PoolSize edits and does not apply
+     Performance-core CPU affinity on Intel hybrid CPUs.
+   - Instead of creating a second .exe binary or replacing/renaming BmLauncher.exe
+     on disk, this pack updates Steam's LaunchOptions in localconfig.vdf:
+       cmd /c start "" /b /wait [/affinity <HEX>] "...\Binaries\Win32\BatmanAC.exe" & rem %command%
+   - Why this works cleanly:
+       a) %command% (Steam's BmLauncher.exe target) sits safely behind "rem" so
+          Unreal Engine 3's URL parser never misreads BmLauncher.exe as a map name.
+       b) Double-clicking your ORIGINAL Steam Desktop icon (or Play in Steam)
+          launches the exact original BatmanAC.exe directly, pinned to P-cores
+          on hybrid CPUs, with Steam Overlay, Achievements, and Cloud Saves 100%
+          working.
+       c) Any older duplicate "Batman Arkham City (Optimized).lnk" is removed
+          automatically; Epic/GOG non-Steam builds still get standalone helpers.
+       d) Stock BmLauncher.exe remains untouched (openable anytime via Menu [8]).
 
-2. Optional "Batman Arkham City (Optimized).lnk" (NOT a new .exe!)
-   - This does NOT create a second BatmanAC.exe!
-   - It is an optional Windows shortcut (off by default so your Desktop stays
-     clean with only Steam's icon) that runs launchers\Launch-ArkhamCity-Optimized.ps1:
-       a) Launches the EXACT SAME original Binaries\Win32\BatmanAC.exe with
-          "-nolauncher" (skips BmLauncher.exe while keeping Steam Achievements
-          & Cloud Saves active via Win32\steam_appid.txt = 200260).
-       b) Sets Windows ProcessorAffinity on that running BatmanAC.exe process
-          so Intel Hybrid CPUs run strictly on Performance Cores (P-cores)
-          instead of Efficiency Cores (E-cores).
-
-3. Why we do NOT overwrite or replace BatmanAC.exe directly:
+2. Why we do NOT overwrite or replace BatmanAC.exe directly:
    - BatmanAC.exe is tied to Steamworks DRM, achievements, and file integrity.
    - Modifying BatmanAC.exe directly breaks Steam verification and can trigger
      antivirus false positives.
    - All config, shader, runtime, and Windows fixes apply cleanly to the
-     original BatmanAC.exe even when launched directly from Steam.
+     original BatmanAC.exe launched straight from Steam.
 
 --------------------------------------------------------------------------------
 PART 2: WHAT REALLY INTERNALLY CAUSES THE CRASHES, STUTTERS, & BUGS
@@ -100,12 +99,25 @@ PART 2: WHAT REALLY INTERNALLY CAUSES THE CRASHES, STUTTERS, & BUGS
    - Windows can schedule UE3 threads onto slower E-cores, causing hitches.
    - Legacy "AMD Dual-Core Optimizer" disrupts thread scheduling on Ryzen CPUs.
 
-9. Input, Launcher, & Mod Conflicts
+9. In-Game Gameplay, Input, Save Softlock, Audio & Calendar Man Bugs
    - BmInput.ini enables bEnableMouseSmoothing=true by default (sluggish aim).
    - UserInput.ini omits Catwoman's Quickfire Disarm (CI_QuickWhip) keyboard
-     bind once Quickfire Caltrops is unlocked.
-   - Stock BmLauncher.exe requires .NET 3.5 and resets custom INI tweaks.
-   - Controller/USB HID polling or Steam Input can cause periodic stutters.
+     bind once Quickfire Caltrops is unlocked (and blindly appending at EOF can
+     miss [Engine.PlayerInput] unless inserted strictly inside that section).
+   - High FPS (>120-144 FPS) breaks UE3 cloth/delta-time collision checks: cape
+     stretches/flickers, dive-glide momentum stalls, and Wonder Tower elevator /
+     Solomon Grundy / vent geometry collisions can softlock.
+   - Virtual HID drivers (vJoy, ViGEm, Synthetic Gamepads) or Steam Input loops
+     make AllowJoystickInput=1 spin the camera continuously.
+   - Arkham City uses 1 rolling autosave slot per profile (stored under
+     Steam\userdata\<id>\200260\remote\Save*.sgd on Steam, NOT Documents\SaveData),
+     so boss arena void locks or "Cast of NULL to Package failed" crashes during
+     transitions can trap progress without rolling snapshots.
+   - Arkham City uses Audiokinetic Wwise (2011.1.0 #3886): Windows audio formats
+     above 48 kHz (e.g., 96-192 kHz) often cause crackling.
+   - Calendar Man's ("Storyteller" achievement) holiday table covers a 10-year
+     window after 2011 launch, causing floating holiday checks to fail post-2021
+     unless Windows year is temporarily set offline to 2012/2013.
    - Raw BmGame.upk mod installers overwrite existing modded BmGame.upk files
      without backing them up.
 
@@ -131,17 +143,21 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
     * DX9_UltraStable_Smooth / Balanced4GB_DX9 / MinSpec_DX9 (lowest graphics
       with DetailMode=0, Fog/AO/Bloom/DoF/Shadows stripped + ScreenPercentage=75%)
     * Unlocked FPS >60 Hz: UseVsync=False, MinSmoothedFrameRate=0 (no slow-mo),
-      MaxSmoothedFrameRate = Monitor Hz + 2 up to 144 FPS (physics-safe) or
-      bSmoothFrameRate=FALSE (uncapped) or 60 FPS (cool laptop / Alt+Z)
+      physics-safe ceilings: 90 FPS (Zero-Glitch Sweet-Spot), 120 FPS, or
+      Monitor-Matched <= 144 FPS (prevents cape flicker & vent/glide softlocks)
     * PhysXLevel = 0 (crash-proof default; forced 0 on RTX 50 / AMD / Intel)
     * Fast-Boot: Comments ;StartupMovies=Startup.swf in BmEngine.ini AND
       safely renames unskippable intro logos in BmGame\Movies\
       (Startup.swf, StartupNV.swf, Startup_original.swf, bac_logo.usm,
       bac_logo_fra.usm -> *.bak) while keeping all story cutscenes intact
     * Read-Only lock on BmEngine.ini & UserEngine.ini so BmLauncher won't wipe it
-- Input & QoL:
+- Input, Controller & Gameplay Fixes [1] / [7] / [8]:
     * bEnableMouseSmoothing=false in BmInput.ini
-    * Optional [7] Catwoman Quickfire Disarm (CI_QuickWhip) UserInput.ini fix
+    * Catwoman Quickfire Disarm (CI_QuickWhip) inserted cleanly inside
+      [Engine.PlayerInput] of UserInput.ini during Setup [1] or Option [7]
+    * Detects Virtual/Duplicate HID controllers + AllowJoystickInput=0/1 toggle
+    * Menu [8]: Built-in guide for Wwise 24-bit/48000Hz audio crackle, boss
+      softlocks, Calendar Man 12 offline 2012/2013 dates, & stock BmLauncher.exe
 - DX11 Shader Fix [4]:
     * Backs up original 425,579-byte SM5 & SM3 caches, installs verified
       425,942-byte SM5 & SM3 shader caches (fixes DX11 lighting/bloom glitches)
@@ -149,15 +165,20 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
     * Installs official 32-bit (x32) DXVK DLLs (d3d11.dll + dxgi.dll for DX11,
       or d3d9.dll for DX9) + 32-bit-safe dxvk.conf (dxgi.maxDeviceMemory=2048)
       to cure AMD / Intel Arc / native D3D11 draw-call stutter
-- Windows Stability & Hybrid CPU:
-    * Script #3 (Admin): Disables CFG & Mandatory ASLR strictly for BatmanAC.exe
-      and BmLauncher.exe + optional Windows MPO disable (OverlayTestMode=5)
+- Windows Stability & Original Steam Shortcut Launch:
+    * Script #3 (Admin): Atomic single-call Set-ProcessMitigation disabling CFG
+      and Mandatory ASLR strictly for BatmanAC.exe & BmLauncher.exe + optional
+      Windows MPO disable (OverlayTestMode=5)
     * Per-user AppCompatFlags: DISABLEDXMAXIMIZEDWINDOWEDMODE on BatmanAC.exe
-    * P-Core Affinity launcher (Launch-ArkhamCity-Optimized.ps1) pinning
-      BatmanAC.exe -nolauncher to Performance cores only
-- Backups & Mod Safety:
-    * Permanent backups of all 5 INIs, SaveData, shaders, and BmGame.upk
-      (pre_toolkit.bak) before any modification; 1-click full restore via script #2.
-    * Option [9] cleans personal backups, launchers, and diagnostic reports
+    * Steam LaunchOptions (localconfig.vdf AppID 200260): Original Steam icon
+      launches BatmanAC.exe directly with Hybrid CPU P-Core affinity (zero 2nd
+      .exe or duplicate shortcut, 100% Steam Overlay & Achievements safe)
+- Backups & SaveData Softlock Protection [9]:
+    * Permanent backups of all 5 INIs, localconfig.vdf, shaders, BmGame.upk
+      (pre_toolkit.bak), PLUS both Documents\SaveData and actual active Steam
+      Cloud saves (Steam\userdata\...\200260\remote\Save*.sgd) with rolling
+      snapshots [9] to recover from boss/autosave traps; 1-click full restore
+      via script #2.
+    * Option [C] cleans personal backups, launchers, and diagnostic reports
       before zipping for Nexus Mods or GitHub upload.
 ================================================================================
