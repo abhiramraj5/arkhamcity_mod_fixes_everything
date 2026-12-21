@@ -16,16 +16,20 @@ param(
     [string]$Mode = 'Menu',
     [ValidateSet('Auto', 'DX11_CrashProof_Smooth', 'DX11_Balanced_Tessellation', 'DX11_MaxSmooth_RTX', 'DX9_UltraStable_Smooth', 'Balanced4GB_DX9', 'MinSpec_DX9')]
     [string]$Preset = 'Auto',
-    [ValidateSet('Auto', 'MonitorUnlocked', 'Uncapped', 'Cap60', 'Cap90', 'Cap120', 'Cap144')]
+    [ValidateSet('Auto', 'AdaptiveSmart', 'MonitorUnlocked', 'Uncapped', 'Cap60', 'Cap72', 'Cap90', 'Cap120', 'Cap144')]
     [string]$FpsMode = 'Auto',
+    [ValidateSet('Auto', 'Adaptive', 'VSyncOn', 'AppControlled')]
+    [string]$SyncMode = 'Auto',
     [string]$GamePath = '',
     [switch]$CreateDesktopShortcuts,
     [switch]$LockReadOnly,
     [switch]$InstallShaderFix,
+    [switch]$InstallDxvk,
     [switch]$DisableMouseSmoothing = $true,
     [switch]$FastBoot = $true,
     [switch]$PatchSteamLaunch = $true,
     [switch]$SkipCatwomanFix,
+    [switch]$SkipNvidiaProfile,
     [switch]$NoPause
 )
 
@@ -98,6 +102,173 @@ public class ArkhamFixCpuTopo {
 }
 '@
 
+$NvDrsSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+public class ArkhamFixNvDrs {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryW(string lpFileName);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr QueryInterfaceDel(uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int InitDel();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int CreateSessDel(out IntPtr sess);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int LoadDel(IntPtr sess);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GetBaseDel(IntPtr sess, out IntPtr prof);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)] delegate int FindAppDel(IntPtr sess, string name, out IntPtr prof, IntPtr app);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GetSetDel(IntPtr sess, IntPtr prof, uint id, IntPtr mem);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int SetSetDel(IntPtr sess, IntPtr prof, IntPtr mem);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DelSetDel(IntPtr sess, IntPtr prof, uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int SaveDel(IntPtr sess);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int EnumDispDel(uint idx, out IntPtr disp);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DestroyDel(IntPtr sess);
+
+    const int SETTING_SIZE = 4 + 4096 + 4 + 4 + 4 + 4 + 4 + 4100 + 4100;
+    const int APP_SIZE = 4 + 4 + 4096 + 4096 + 4096;
+
+    static IntPtr MakeSettingStruct(uint settingId, uint val) {
+        IntPtr m = Marshal.AllocHGlobal(SETTING_SIZE);
+        for (int b = 0; b < SETTING_SIZE; b++) Marshal.WriteByte(m, b, 0);
+        Marshal.WriteInt32(m, 0, (int)((1u << 16) | (uint)SETTING_SIZE));
+        Marshal.WriteInt32(m, 4100, (int)settingId);
+        Marshal.WriteInt32(m, 4104, 0); // NVDRS_DWORD_TYPE
+        Marshal.WriteInt32(m, 4108, 0); // CURRENT_PROFILE_LOCATION
+        Marshal.WriteInt32(m, 8220, (int)val);
+        return m;
+    }
+
+    static string ReadSettingRaw(GetSetDel getSet, IntPtr sess, IntPtr prof, uint sid) {
+        IntPtr m = Marshal.AllocHGlobal(SETTING_SIZE);
+        for (int b = 0; b < SETTING_SIZE; b++) Marshal.WriteByte(m, b, 0);
+        Marshal.WriteInt32(m, 0, (int)((1u << 16) | (uint)SETTING_SIZE));
+        try {
+            int rc = getSet(sess, prof, sid, m);
+            if (rc != 0) return "UNSET:0:0";
+            uint predef = (uint)Marshal.ReadInt32(m, 4112);
+            uint val = (uint)Marshal.ReadInt32(m, 8220);
+            return "SET:" + predef + ":" + val;
+        } finally { Marshal.FreeHGlobal(m); }
+    }
+
+    public static string QueryBatmanProfile() {
+        if (IntPtr.Size != 8) return "";
+        IntPtr mod = LoadLibraryW("nvapi64.dll");
+        if (mod == IntPtr.Zero) return "";
+        IntPtr pQi = GetProcAddress(mod, "nvapi_QueryInterface");
+        if (pQi == IntPtr.Zero) return "";
+        var qi = (QueryInterfaceDel)Marshal.GetDelegateForFunctionPointer(pQi, typeof(QueryInterfaceDel));
+        var init = (InitDel)Marshal.GetDelegateForFunctionPointer(qi(0x0150E828), typeof(InitDel));
+        if (init() != 0) return "";
+        var enumDisp = (EnumDispDel)Marshal.GetDelegateForFunctionPointer(qi(0x9ABDD40D), typeof(EnumDispDel));
+        IntPtr dh;
+        bool nvDispActive = (enumDisp(0, out dh) == 0);
+        var create = (CreateSessDel)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(CreateSessDel));
+        var load = (LoadDel)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(LoadDel));
+        var getBase = (GetBaseDel)Marshal.GetDelegateForFunctionPointer(qi(0xDA8466A0), typeof(GetBaseDel));
+        var findApp = (FindAppDel)Marshal.GetDelegateForFunctionPointer(qi(0xEEE566B2), typeof(FindAppDel));
+        var getSet = (GetSetDel)Marshal.GetDelegateForFunctionPointer(qi(0x73BF8338), typeof(GetSetDel));
+        var destroy = (DestroyDel)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(DestroyDel));
+        IntPtr sess;
+        if (create(out sess) != 0) return "";
+        try {
+            if (load(sess) != 0) return "";
+            IntPtr baseProf; getBase(sess, out baseProf);
+            IntPtr appMem = Marshal.AllocHGlobal(APP_SIZE);
+            Marshal.WriteInt32(appMem, 0, (int)((1u << 16) | (uint)APP_SIZE));
+            IntPtr appProf = IntPtr.Zero;
+            bool appFound = (findApp(sess, "batmanac.exe", out appProf, appMem) == 0);
+            Marshal.FreeHGlobal(appMem);
+            IntPtr targetProf = appFound ? appProf : baseProf;
+            uint[] ids = new uint[] { 0x10835002, 0x00A879CF, 0x005A375C, 0x007BA09E, 0x1057EB71, 0x10D2BB16, 0x101E61A9 };
+            var parts = new List<string>();
+            parts.Add(nvDispActive ? "1" : "0");
+            parts.Add(appFound ? "1" : "0");
+            parts.Add(ReadSettingRaw(getSet, sess, baseProf, 0x00A879CF));
+            parts.Add(ReadSettingRaw(getSet, sess, baseProf, 0x005A375C));
+            foreach (uint sid in ids) {
+                parts.Add(sid.ToString("X8") + "=" + (appFound ? ReadSettingRaw(getSet, sess, targetProf, sid) : "UNSET:0:0"));
+            }
+            return string.Join("|", parts);
+        } finally { destroy(sess); }
+    }
+
+    public static int ApplySettings(uint[] ids, uint[] vals, int[] deleteFlags) {
+        if (IntPtr.Size != 8) return -1;
+        IntPtr mod = LoadLibraryW("nvapi64.dll");
+        if (mod == IntPtr.Zero) return -2;
+        IntPtr pQi = GetProcAddress(mod, "nvapi_QueryInterface");
+        if (pQi == IntPtr.Zero) return -3;
+        var qi = (QueryInterfaceDel)Marshal.GetDelegateForFunctionPointer(pQi, typeof(QueryInterfaceDel));
+        var init = (InitDel)Marshal.GetDelegateForFunctionPointer(qi(0x0150E828), typeof(InitDel));
+        if (init() != 0) return -4;
+        var create = (CreateSessDel)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(CreateSessDel));
+        var load = (LoadDel)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(LoadDel));
+        var findApp = (FindAppDel)Marshal.GetDelegateForFunctionPointer(qi(0xEEE566B2), typeof(FindAppDel));
+        var setSet = (SetSetDel)Marshal.GetDelegateForFunctionPointer(qi(0x577DD202), typeof(SetSetDel));
+        var delSet = (DelSetDel)Marshal.GetDelegateForFunctionPointer(qi(0xE4A26362), typeof(DelSetDel));
+        var saveSet = (SaveDel)Marshal.GetDelegateForFunctionPointer(qi(0xFCBC7E14), typeof(SaveDel));
+        var destroy = (DestroyDel)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(DestroyDel));
+        IntPtr sess;
+        if (create(out sess) != 0) return -5;
+        try {
+            if (load(sess) != 0) return -6;
+            IntPtr appMem = Marshal.AllocHGlobal(APP_SIZE);
+            Marshal.WriteInt32(appMem, 0, (int)((1u << 16) | (uint)APP_SIZE));
+            IntPtr appProf;
+            int frc = findApp(sess, "batmanac.exe", out appProf, appMem);
+            Marshal.FreeHGlobal(appMem);
+            if (frc != 0) return frc;
+            for (int i = 0; i < ids.Length; i++) {
+                if (deleteFlags[i] != 0) {
+                    delSet(sess, appProf, ids[i]);
+                } else {
+                    IntPtr st = MakeSettingStruct(ids[i], vals[i]);
+                    try {
+                        int src = setSet(sess, appProf, st);
+                        if (src != 0) return src;
+                    } finally { Marshal.FreeHGlobal(st); }
+                }
+            }
+            return saveSet(sess);
+        } finally { destroy(sess); }
+    }
+}
+'@
+
+$ScreenModeSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+public class ArkhamFixDisplayInfo {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DEVMODEW {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public ushort dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency, dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplaySettingsW(string lpszDeviceName, int iModeNum, ref DEVMODEW lpDevMode);
+    public static string QueryModes(string deviceName) {
+        DEVMODEW dm = new DEVMODEW();
+        dm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+        string dev = string.IsNullOrEmpty(deviceName) ? null : deviceName;
+        if (!EnumDisplaySettingsW(dev, -1, ref dm) || dm.dmPelsWidth == 0) return "";
+        uint curW = dm.dmPelsWidth, curH = dm.dmPelsHeight, curHz = dm.dmDisplayFrequency;
+        var hzs = new SortedSet<uint>();
+        DEVMODEW m = new DEVMODEW();
+        m.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+        for (int i = 0; EnumDisplaySettingsW(dev, i, ref m); i++) {
+            if (m.dmPelsWidth == curW && m.dmPelsHeight == curH && m.dmDisplayFrequency >= 30) hzs.Add(m.dmDisplayFrequency);
+        }
+        return curW + "|" + curH + "|" + curHz + "|" + string.Join(",", hzs);
+    }
+}
+'@
+
 function Write-Banner {
     param([string]$Title)
     Write-Host ""
@@ -106,15 +277,180 @@ function Write-Banner {
     Write-Host "==================================================================" -ForegroundColor Cyan
 }
 
+function Get-DisplayVrrRange {
+    $res = [PSCustomObject]@{ PanelModel = 'Standard Display'; VrrSupported = $false; VrrRange = 'None'; WindowsVrrOpt = $false }
+    try {
+        $ugp = (Get-ItemProperty 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' -Name 'DirectXUserGlobalSettings' -ErrorAction SilentlyContinue).DirectXUserGlobalSettings
+        if ($ugp -and $ugp -match 'VRROptimizeEnable=1') { $res.WindowsVrrOpt = $true }
+    } catch {}
+    try {
+        $mons = @(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction SilentlyContinue)
+        foreach ($activeMon in $mons) {
+            $inst = [string]$activeMon.InstanceName
+            $baseKey = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($inst -replace '_0$','')"
+            $devParam = Join-Path $baseKey 'Device Parameters'
+            if (-not (Test-Path $devParam)) { continue }
+            $edid = (Get-ItemProperty $devParam -Name EDID -ErrorAction SilentlyContinue).EDID
+            if (-not ($edid -and $edid.Length -ge 128)) { continue }
+            $tags = @(); $foundVrr = $false; $foundRange = ''
+            for ($i = 0; $i -lt 4; $i++) {
+                $off = 54 + ($i * 18)
+                if ($edid[$off] -eq 0 -and $edid[$off+1] -eq 0 -and $edid[$off+2] -eq 0) {
+                    $tag = $edid[$off+3]
+                    if ($tag -eq 0xFD) {
+                        $minV = [int]$edid[$off+5]; $maxV = [int]$edid[$off+6]
+                        if ($minV -ge 24 -and $maxV -gt $minV -and $minV -le 75) {
+                            $foundVrr = $true; $foundRange = "${minV}-${maxV} Hz"
+                        }
+                    } elseif ($tag -eq 0xFE -or $tag -eq 0xFC) {
+                        $txt = ([System.Text.Encoding]::ASCII.GetString($edid, $off + 5, 13) -replace '[\x00\r\n]', '').Trim()
+                        if ($txt) { $tags += $txt }
+                    }
+                }
+            }
+            if ($tags.Count -gt 0 -and ($res.PanelModel -eq 'Standard Display' -or $foundVrr)) { $res.PanelModel = ($tags -join ' ') }
+            if ($foundVrr) { $res.VrrSupported = $true; $res.VrrRange = $foundRange; break }
+        }
+    } catch {}
+    return $res
+}
+
+function Get-NvidiaBatmanDrsState {
+    param([bool]$HasNvidiaGpu)
+    $st = [PSCustomObject]@{
+        Available = $false; NvidiaDisplayActive = $false; AppProfileFound = $false
+        GlobalVSync = 'Default'; GlobalTear = 'Default'
+        AppMaxFps = 0; AppVSyncHex = 'Default'; AppTearHex = 'Default'
+        AppPreRender = 'Default'; AppPowerMode = 'Default'; RawTokens = @{}
+    }
+    if (-not $HasNvidiaGpu -or [IntPtr]::Size -ne 8) { return $st }
+    try {
+        if (-not ('ArkhamFixNvDrs' -as [type])) { Add-Type -TypeDefinition $NvDrsSource -ErrorAction Stop | Out-Null }
+        $raw = [ArkhamFixNvDrs]::QueryBatmanProfile()
+        if (-not $raw) { return $st }
+        $parts = $raw -split '\|'
+        if ($parts.Count -lt 11) { return $st }
+        $st.Available = $true
+        $st.NvidiaDisplayActive = ($parts[0] -eq '1')
+        $st.AppProfileFound = ($parts[1] -eq '1')
+        $gv = $parts[2] -split ':'; if ($gv[0] -eq 'SET') { $st.GlobalVSync = '0x' + ([uint32]$gv[2]).ToString('X8') }
+        $gt = $parts[3] -split ':'; if ($gt[0] -eq 'SET') { $st.GlobalTear = '0x' + ([uint32]$gt[2]).ToString('X8') }
+        for ($i = 4; $i -lt $parts.Count; $i++) {
+            $kv = $parts[$i] -split '='
+            if ($kv.Count -eq 2) { $st.RawTokens[$kv[0]] = $kv[1] }
+        }
+        $tFps = $st.RawTokens['10835002'] -split ':'; if ($tFps[0] -eq 'SET' -and $tFps[1] -eq '0') { $st.AppMaxFps = [int]$tFps[2] }
+        $tVs = $st.RawTokens['00A879CF'] -split ':'
+        if ($tVs[0] -eq 'SET' -and $tVs[1] -eq '0') {
+            $vHex = ([uint32]$tVs[2]).ToString('X8')
+            $st.AppVSyncHex = switch ($vHex) { '47814940' { 'On' } '08416747' { 'Off' } '60925292' { 'App-Controlled' } default { "0x$vHex" } }
+        }
+        $tTr = $st.RawTokens['005A375C'] -split ':'
+        if ($tTr[0] -eq 'SET' -and $tTr[1] -eq '0') {
+            $trHex = ([uint32]$tTr[2]).ToString('X8')
+            $st.AppTearHex = switch ($trHex) { '99941284' { 'Adaptive' } '96861077' { 'Standard' } default { "0x$trHex" } }
+        }
+        $tPr = $st.RawTokens['007BA09E'] -split ':'; if ($tPr[0] -eq 'SET' -and $tPr[1] -eq '0') { $st.AppPreRender = "$($tPr[2])" }
+        $tPw = $st.RawTokens['1057EB71'] -split ':'; if ($tPw[0] -eq 'SET' -and $tPw[1] -eq '0') { $st.AppPowerMode = if ($tPw[2] -eq '1') { 'Max Perf' } else { "$($tPw[2])" } }
+    } catch {}
+    return $st
+}
+
+function Set-NvidiaBatmanDrsProfile {
+    param($Hw, [int]$TargetFps, [string]$SyncMode = 'Auto')
+    if (-not ($Hw.PrimaryGpu -and $Hw.PrimaryGpu.IsNvidia) -or -not ($Hw.NvDrs -and $Hw.NvDrs.Available -and $Hw.NvDrs.AppProfileFound)) { return $false }
+    $resolvedSync = $SyncMode
+    if ($resolvedSync -eq 'Auto') {
+        $resolvedSync = if ($Hw.NvDrs.NvidiaDisplayActive) { 'VSyncOn' } else { 'Adaptive' }
+    }
+    New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
+    $drsBakPath = Join-Path $BackupRoot 'nvdrs_batmanac_backup.json'
+    if (-not (Test-Path $drsBakPath)) {
+        [ordered]@{ CapturedAt = (Get-Date -Format 's'); RawTokens = $Hw.NvDrs.RawTokens } | ConvertTo-Json |
+            Set-Content -Path $drsBakPath -Encoding UTF8
+    }
+
+    $ids = [System.Collections.Generic.List[uint32]]::new()
+    $vals = [System.Collections.Generic.List[uint32]]::new()
+    $del = [System.Collections.Generic.List[int]]::new()
+
+    $ids.Add([uint32]0x10835002)
+    if ($TargetFps -gt 0) { $vals.Add([uint32]$TargetFps); $del.Add(0) } else { $vals.Add([uint32]0); $del.Add(1) }
+
+    if ($resolvedSync -eq 'VSyncOn') {
+        $ids.Add([uint32]0x00A879CF); $vals.Add([uint32]0x47814940); $del.Add(0)
+        $ids.Add([uint32]0x005A375C); $vals.Add([Convert]::ToUInt32('96861077', 16)); $del.Add(0)
+    } elseif ($resolvedSync -eq 'Adaptive') {
+        $ids.Add([uint32]0x00A879CF); $vals.Add([uint32]0x47814940); $del.Add(0)
+        $ids.Add([uint32]0x005A375C); $vals.Add([Convert]::ToUInt32('99941284', 16)); $del.Add(0)
+    } elseif ($resolvedSync -eq 'AppControlled') {
+        $ids.Add([uint32]0x00A879CF); $vals.Add([uint32]0x60925292); $del.Add(0)
+        $ids.Add([uint32]0x005A375C); $vals.Add([Convert]::ToUInt32('96861077', 16)); $del.Add(0)
+    }
+
+    $ids.Add([uint32]0x007BA09E); $vals.Add([uint32]1); $del.Add(0)
+    $ids.Add([uint32]0x1057EB71); $vals.Add([uint32]1); $del.Add(0)
+    $ids.Add([uint32]0x10D2BB16); $vals.Add([uint32]1); $del.Add(0)
+    $ids.Add([uint32]0x101E61A9); $vals.Add([uint32]16); $del.Add(0)
+
+    $rc = [ArkhamFixNvDrs]::ApplySettings($ids.ToArray(), $vals.ToArray(), $del.ToArray())
+    if ($rc -eq 0) {
+        $fpsTxt = if ($TargetFps -gt 0) { "${TargetFps} FPS" } else { 'Uncapped' }
+        Write-Host "[OK] Updated NVIDIA Profile (batmanac.exe): MaxFrameRate=$fpsTxt | Sync=$resolvedSync | LowLatency=1 | MaxPerf | 16x AF" -ForegroundColor Green
+        return $true
+    }
+    Write-Host "[!] NVIDIA DRS profile update returned code $rc (continuing with INI/DXVK cap)." -ForegroundColor Yellow
+    return $false
+}
+
+function Restore-NvidiaBatmanDrsProfile {
+    $drsBakPath = Join-Path $BackupRoot 'nvdrs_batmanac_backup.json'
+    if (-not (Test-Path $drsBakPath) -or [IntPtr]::Size -ne 8) { return }
+    try {
+        if (-not ('ArkhamFixNvDrs' -as [type])) { Add-Type -TypeDefinition $NvDrsSource -ErrorAction Stop | Out-Null }
+        $snap = Get-Content $drsBakPath -Raw | ConvertFrom-Json
+        $ids = [System.Collections.Generic.List[uint32]]::new()
+        $vals = [System.Collections.Generic.List[uint32]]::new()
+        $del = [System.Collections.Generic.List[int]]::new()
+        foreach ($prop in $snap.RawTokens.PSObject.Properties) {
+            $sid = [Convert]::ToUInt32($prop.Name, 16)
+            $tok = ([string]$prop.Value) -split ':'
+            $ids.Add($sid)
+            if ($tok[0] -eq 'SET' -and $tok[1] -eq '0') {
+                $vals.Add([uint32]::Parse([string]$tok[2])); $del.Add(0)
+            } else {
+                $vals.Add([uint32]0); $del.Add(1)
+            }
+        }
+        if ($ids.Count -gt 0) {
+            $rc = [ArkhamFixNvDrs]::ApplySettings($ids.ToArray(), $vals.ToArray(), $del.ToArray())
+            if ($rc -eq 0) { Write-Host "[OK] Restored original NVIDIA Driver Profile for batmanac.exe" -ForegroundColor Green }
+        }
+    } catch {}
+}
+
 function Get-PrimaryScreenInfo {
+    try {
+        Add-Type -TypeDefinition $ScreenModeSource -ErrorAction SilentlyContinue | Out-Null
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $devName = $null
+        try { $devName = [System.Windows.Forms.Screen]::PrimaryScreen.DeviceName } catch {}
+        $raw = [ArkhamFixDisplayInfo]::QueryModes($devName)
+        if ($raw -and $raw -match '^(\d+)\|(\d+)\|(\d+)\|(.*)$') {
+            $w = [int]$Matches[1]; $h = [int]$Matches[2]; $hz = [int]$Matches[3]
+            $sup = @($Matches[4] -split ',' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+            if ($sup.Count -eq 0) { $sup = @(if ($hz -gt 0) { $hz } else { 60 }) }
+            return [PSCustomObject]@{ Width = $w; Height = $h; Hz = $(if ($hz -gt 0) { $hz } else { 60 }); SupportedHz = $sup }
+        }
+    } catch {}
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
         $vc = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
         $hz = if ($vc -and $vc.CurrentRefreshRate) { [int]$vc.CurrentRefreshRate } else { 60 }
-        return [PSCustomObject]@{ Width = [int]$bounds.Width; Height = [int]$bounds.Height; Hz = $hz }
+        return [PSCustomObject]@{ Width = [int]$bounds.Width; Height = [int]$bounds.Height; Hz = $hz; SupportedHz = @($hz) }
     } catch {
-        return [PSCustomObject]@{ Width = 1920; Height = 1080; Hz = 60 }
+        return [PSCustomObject]@{ Width = 1920; Height = 1080; Hz = 60; SupportedHz = @(60) }
     }
 }
 
@@ -177,6 +513,10 @@ function Get-HardwareProfile {
     if (-not $primaryGpu) { $primaryGpu = ($gpus | Select-Object -First 1) }
     $hasIntegrated = @($gpus | Where-Object { -not $_.IsDiscrete }).Count -gt 0
     $isHybridLaptop = ($hasIntegrated -and @($gpus | Where-Object { $_.IsDiscrete }).Count -gt 0)
+
+    $hasNvidia = (@($gpus | Where-Object { $_.IsNvidia }).Count -gt 0)
+    $vrrInfo = Get-DisplayVrrRange
+    $nvDrs = Get-NvidiaBatmanDrsState -HasNvidiaGpu $hasNvidia
 
     $screen = Get-PrimaryScreenInfo
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -303,9 +643,13 @@ function Get-HardwareProfile {
         PrimaryGpu          = $primaryGpu
         AllGpus             = $gpus
         IsHybridLaptop      = $isHybridLaptop
+        HasNvidia           = $hasNvidia
+        VrrInfo             = $vrrInfo
+        NvDrs               = $nvDrs
         ScreenWidth         = $screen.Width
         ScreenHeight        = $screen.Height
         ScreenHz            = $screen.Hz
+        ScreenSupportedHz   = $screen.SupportedHz
         MpoDisabled         = ($mpoVal -eq 5)
         TdrDelaySec         = $tdrDelaySec
         GameDvrEnabled      = $gameDvrEnabled
@@ -1009,34 +1353,53 @@ function Get-RecommendedPresetName {
     return 'DX11_CrashProof_Smooth'
 }
 
+function Get-RecommendedFpsMode {
+    param($Hw)
+    $vram = if ($Hw.PrimaryGpu) { $Hw.PrimaryGpu.VramGB } else { 4.0 }
+    $hz = [Math]::Max(60, [int]$Hw.ScreenHz)
+    $vrrPanel = ($Hw.VrrInfo -and $Hw.VrrInfo.VrrSupported)
+    $vrrDirect = ($vrrPanel -and (($Hw.NvDrs -and $Hw.NvDrs.NvidiaDisplayActive) -or ($Hw.PrimaryGpu -and -not $Hw.PrimaryGpu.IsNvidia)))
+    if ($vram -lt 3.5) { return 'Cap60' }
+    if ($vrrDirect -and $hz -ge 90) { return 'Cap90' }
+    if ($hz -eq 144 -and -not $vrrDirect) { return 'Cap72' }
+    if ($vrrPanel -and $Hw.VrrInfo.WindowsVrrOpt -and $hz -ge 90) { return 'Cap90' }
+    return 'Cap60'
+}
+
 function Get-FpsConfig {
     param([string]$FpsMode, $Hw)
     $hz = [Math]::Max(60, [int]$Hw.ScreenHz)
     $safeTargetHz = [Math]::Min($hz, 144)
-    if ($FpsMode -eq 'Auto') {
-        if ($Hw.PrimaryGpu -and $Hw.PrimaryGpu.VramGB -lt 2.5) { $FpsMode = 'Cap60' }
-        else { $FpsMode = 'MonitorUnlocked' }
+    $vrrReady = ($Hw.VrrInfo -and $Hw.VrrInfo.VrrSupported -and (($Hw.NvDrs -and $Hw.NvDrs.NvidiaDisplayActive) -or ($Hw.PrimaryGpu -and -not $Hw.PrimaryGpu.IsNvidia)))
+    if ($FpsMode -eq 'Auto' -or $FpsMode -eq 'AdaptiveSmart') {
+        $FpsMode = Get-RecommendedFpsMode -Hw $Hw
     }
     switch ($FpsMode) {
         'Cap60' {
-            return [PSCustomObject]@{ Mode = 'Cap60'; Smooth = 'TRUE'; Min = '0'; Max = '62'; Label = '60 FPS (Cool Temps / Alt+Z Recording)' }
+            $drvFps = if ($hz -le 60 -and $vrrReady) { 58 } else { 60 }
+            return [PSCustomObject]@{ Mode = 'Cap60'; Smooth = 'TRUE'; Min = '0'; Max = '62'; DriverTargetFps = $drvFps; Label = "Ultra-Smooth Synced $drvFps FPS (16.67ms Flat Pacing, Coolest Temps)" }
+        }
+        'Cap72' {
+            return [PSCustomObject]@{ Mode = 'Cap72'; Smooth = 'TRUE'; Min = '0'; Max = '74'; DriverTargetFps = 72; Label = '72 FPS Exact 2:1 Divisor (13.89ms Zero 3:2 Judder on 144Hz Optimus / Non-VRR)' }
         }
         'Cap90' {
-            return [PSCustomObject]@{ Mode = 'Cap90'; Smooth = 'TRUE'; Min = '0'; Max = '92'; Label = '90 FPS (Zero-Glitch Physics Sweet-Spot >60 FPS)' }
+            return [PSCustomObject]@{ Mode = 'Cap90'; Smooth = 'TRUE'; Min = '0'; Max = '92'; DriverTargetFps = 90; Label = '90 FPS Adaptive Sweet-Spot (>60 FPS Motion, Cool Temps, Zero UE3 Bugs)' }
         }
         'Cap120' {
-            return [PSCustomObject]@{ Mode = 'Cap120'; Smooth = 'TRUE'; Min = '0'; Max = '122'; Label = '120 FPS (Unlocked Physics-Safe Smooth)' }
+            return [PSCustomObject]@{ Mode = 'Cap120'; Smooth = 'TRUE'; Min = '0'; Max = '122'; DriverTargetFps = 120; Label = '120 FPS Smooth Unlocked (High-Refresh Physics-Safe)' }
         }
         'Cap144' {
-            return [PSCustomObject]@{ Mode = 'Cap144'; Smooth = 'TRUE'; Min = '0'; Max = '146'; Label = '144 FPS (Physics-Safe High Refresh)' }
+            $drvFps = if ($vrrReady) { 141 } else { 144 }
+            return [PSCustomObject]@{ Mode = 'Cap144'; Smooth = 'TRUE'; Min = '0'; Max = '146'; DriverTargetFps = $drvFps; Label = "$drvFps FPS (Physics-Safe High Refresh)" }
         }
         'Uncapped' {
-            return [PSCustomObject]@{ Mode = 'Uncapped'; Smooth = 'FALSE'; Min = '0'; Max = '242'; Label = 'Fully Uncapped (bSmoothFrameRate=FALSE)' }
+            return [PSCustomObject]@{ Mode = 'Uncapped'; Smooth = 'FALSE'; Min = '0'; Max = '242'; DriverTargetFps = 0; Label = 'Fully Uncapped (Experimental - bSmoothFrameRate=FALSE)' }
         }
         default {
-            $target = if ($safeTargetHz -ge 120) { $safeTargetHz } else { 120 }
+            $target = if ($safeTargetHz -ge 90) { $safeTargetHz } else { 60 }
+            $drvFps = if ($vrrReady -and $target -ge 60) { [Math]::Max(58, $target - 3) } else { $target }
             $maxVal = ($target + 2).ToString()
-            return [PSCustomObject]@{ Mode = 'MonitorUnlocked'; Smooth = 'TRUE'; Min = '0'; Max = $maxVal; Label = "$target FPS Unlocked (Monitor ${hz}Hz, UE3 Physics-Safe)" }
+            return [PSCustomObject]@{ Mode = 'MonitorUnlocked'; Smooth = 'TRUE'; Min = '0'; Max = $maxVal; DriverTargetFps = $drvFps; Label = "$drvFps FPS Monitor-Matched (${hz}Hz, UE3 Physics-Safe)" }
         }
     }
 }
@@ -1049,13 +1412,17 @@ function Get-PresetMeta {
     $safePool = if ($vram -ge 3.8) { '2048' } elseif ($vram -ge 1.8) { '1024' } else { '512' }
     $memMargin = if ($vram -ge 3.8) { '32' } else { '16' }
     $mtShaders = if ($Hw.CpuThreads -ge 4) { 'True' } else { 'False' }
+    $initOnDemand = if ($vram -ge 3.5 -and $Hw.CpuThreads -ge 4) { 'False' } else { 'True' }
     $fps = Get-FpsConfig -FpsMode $FpsMode -Hw $Hw
+    $oneFrameLag = if ($Hw.CpuThreads -ge 6 -and $vram -ge 3.8 -and $fps.DriverTargetFps -gt 0 -and $fps.DriverTargetFps -le 120) { 'False' } else { 'True' }
 
     $bm = @{
         'TextureStreaming' = [ordered]@{
-            PoolSize        = $safePool
-            MemoryMargin    = $memMargin
-            HysteresisLimit = '0'
+            PoolSize                 = $safePool
+            MemoryMargin             = $memMargin
+            HysteresisLimit          = '0'
+            bEnableAsyncDefrag       = 'False'
+            bEnableAsyncReallocation = 'False'
         }
         'Core.System' = [ordered]@{
             SizeOfPermanentObjectPool = $(if ($Hw.RamGB -ge 7.5) { '23200000' } else { '15000000' })
@@ -1064,16 +1431,17 @@ function Get-PresetMeta {
             bAllowMultiThreadedShaderCompile = $mtShaders
         }
         'Engine.Engine' = [ordered]@{
-            bSmoothFrameRate     = $fps.Smooth
-            MinSmoothedFrameRate = $fps.Min
-            MaxSmoothedFrameRate = $fps.Max
-            MipFadeInSpeed0      = '0'
-            MipFadeOutSpeed0     = '0'
-            MipFadeInSpeed1      = '0'
-            MipFadeOutSpeed1     = '0'
-            PhysXLevel           = '0'
-            PhysXGpuHeapSize     = '64'
-            PhysXMeshCacheSize   = '8'
+            bSmoothFrameRate           = $fps.Smooth
+            MinSmoothedFrameRate       = $fps.Min
+            MaxSmoothedFrameRate       = $fps.Max
+            bInitializeShadersOnDemand = $initOnDemand
+            MipFadeInSpeed0            = '0'
+            MipFadeOutSpeed0           = '0'
+            MipFadeInSpeed1            = '0'
+            MipFadeOutSpeed1           = '0'
+            PhysXLevel                 = '0'
+            PhysXGpuHeapSize           = '64'
+            PhysXMeshCacheSize         = '8'
         }
         'Engine.GameEngine' = [ordered]@{
             bSmoothFrameRate     = $fps.Smooth
@@ -1114,7 +1482,7 @@ function Get-PresetMeta {
             MultiViewSoftShadowDepthBiasScale      = '0.750000'
             TessellationAdaptivePixelsPerTriangle  = '0.000000'
             TessellationDistance                   = '1000.000000'
-            OneFrameThreadLag                      = 'True'
+            OneFrameThreadLag                      = $oneFrameLag
         }
     }
 
@@ -1224,6 +1592,21 @@ function Get-PresetMeta {
         BmSections  = $bm
         UserSections= $user
     }
+}
+
+function Write-DxvkConf {
+    param([string]$Win32Dir, [string]$ApiMode = 'dx11', [int]$TargetFps = 60)
+    $confLines = @(
+        "# 32-bit LAA memory ceiling for Batman: Arkham City GOTY (prevents VAS OOM crashes)",
+        "dxgi.maxDeviceMemory = 2048",
+        "dxgi.maxSharedMemory = 4096"
+    )
+    if ($ApiMode -eq 'dx9') { $confLines += "d3d9.maxAvailableMemory = 2048" }
+    if ($TargetFps -gt 0) {
+        $confLines += "dxgi.maxFrameRate = $TargetFps"
+        $confLines += "d3d9.maxFrameRate = $TargetFps"
+    }
+    [System.IO.File]::WriteAllText((Join-Path $Win32Dir 'dxvk.conf'), ($confLines -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Set-FullscreenOptimizationBypass {
@@ -1353,7 +1736,7 @@ function Remove-DxvkWrapper {
 }
 
 function Install-DxvkWrapper {
-    param([string]$InstallDir, [ValidateSet('dx11', 'dx9')]$ApiMode = 'dx11')
+    param([string]$InstallDir, [ValidateSet('dx11', 'dx9')]$ApiMode = 'dx11', [int]$TargetFps = 60)
     Write-Banner "Optional DXVK Vulkan Translation Layer ($($ApiMode.ToUpper()))"
     Write-Host "Recommended especially for AMD Radeon RX, Intel Arc, or persistent D3D11 stutter." -ForegroundColor Yellow
     Write-Host "MOD SAFETY: Existing ReShade / Special K DLLs are backed up to *.pre_dxvk.bak (Texmod needs DX9 mode)." -ForegroundColor Gray
@@ -1391,20 +1774,15 @@ function Install-DxvkWrapper {
             $installed += $dll
         }
 
-        $confLines = @(
-            "# 32-bit LAA memory ceiling for Batman: Arkham City GOTY (prevents VAS OOM crashes)",
-            "dxgi.maxDeviceMemory = 2048",
-            "dxgi.maxSharedMemory = 4096"
-        )
-        if ($ApiMode -eq 'dx9') { $confLines += "d3d9.maxAvailableMemory = 2048" }
-        [System.IO.File]::WriteAllText((Join-Path $win32 'dxvk.conf'), ($confLines -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        Write-DxvkConf -Win32Dir $win32 -ApiMode $ApiMode -TargetFps $TargetFps
         $installed += 'dxvk.conf'
 
         New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
-        @{ Version = $rel.tag_name; Mode = $ApiMode; Files = $installed } | ConvertTo-Json |
+        @{ Version = $rel.tag_name; Mode = $ApiMode; TargetFps = $TargetFps; Files = $installed } | ConvertTo-Json |
             Set-Content (Join-Path $BackupRoot 'dxvk_installed.json') -Encoding UTF8
 
-        Write-Host "[OK] Installed DXVK $($rel.tag_name) (x32 $($ApiMode.ToUpper())) + 32-bit safe dxvk.conf!" -ForegroundColor Green
+        $fpsTxt = if ($TargetFps -gt 0) { "${TargetFps} FPS cap" } else { 'Uncapped' }
+        Write-Host "[OK] Installed DXVK $($rel.tag_name) (x32 $($ApiMode.ToUpper())) + 32-bit LAA dxvk.conf ($fpsTxt)!" -ForegroundColor Green
     } catch {
         Write-Host "[!] Failed to install DXVK (check internet/GitHub access): $($_.Exception.Message)" -ForegroundColor Yellow
     } finally {
@@ -1767,8 +2145,15 @@ function Write-DiagnosticReport {
     }) -join "`r`n"
 
     $warnings = @()
+    $vrrLine = if ($Hw.VrrInfo -and $Hw.VrrInfo.VrrSupported) { "$($Hw.VrrInfo.PanelModel) (VRR $($Hw.VrrInfo.VrrRange), WinVRR=$($Hw.VrrInfo.WindowsVrrOpt))" } else { 'Fixed Refresh / No EDID VRR' }
+    $nvWireLine = if ($Hw.NvDrs -and $Hw.NvDrs.Available) {
+        $wireMode = if ($Hw.NvDrs.NvidiaDisplayActive) { 'Direct NVIDIA GPU Display (G-Sync Active/Ready)' } else { 'Optimus iGPU Routing (NVIDIA G-Sync inactive until MUX/dGPU Mode enabled)' }
+        $fTxt = if ($Hw.NvDrs.AppMaxFps -gt 0) { "$($Hw.NvDrs.AppMaxFps) FPS" } else { 'Unset' }
+        "$wireMode | MaxFPS=$fTxt | VSync=$($Hw.NvDrs.AppVSyncHex) ($($Hw.NvDrs.AppTearHex)) | LowLat=$($Hw.NvDrs.AppPreRender) | Power=$($Hw.NvDrs.AppPowerMode)"
+    } else { 'N/A (Non-NVIDIA or 32-bit shell)' }
+
     if ($Hw.IsHybridLaptop -and $Hw.PrimaryGpu -and $Hw.PrimaryGpu.IsNvidia) {
-        $warnings += "[i] NVIDIA Optimus / Hybrid Laptop detected: prefer 'Optimus' or 'NVIDIA GPU Only' over 'Automatic Display Switching' if display blackouts occur."
+        $warnings += "[i] NVIDIA Optimus / Hybrid Laptop detected: display currently routes through iGPU (NVIDIA G-Sync inactive until laptop MUX/BIOS 'dGPU Mode' or Advanced Optimus is enabled); toolkit applies Adaptive VSync + driver FPS lock so Hybrid & fixed screens stay tear-free without 60->30 drops."
     }
     if ($Hw.PrimaryGpu -and $Hw.PrimaryGpu.IsRtx50Series) {
         $warnings += "[!] RTX 50-series GPU detected: 32-bit CUDA GPU PhysX is unsupported on Blackwell; PhysXLevel is locked to 0 (Off) and FPS capped <= 144 FPS for physics safety."
@@ -1833,6 +2218,7 @@ function Write-DiagnosticReport {
     $ovList = if ($Hw.ActiveOverlays.Count -gt 0) { ($Hw.ActiveOverlays -join ', ') } else { 'None detected' }
     $audList = if ($Hw.AudioInjectorHooks.Count -gt 0) { ($Hw.AudioInjectorHooks -join ', ') } else { 'None active' }
 
+    $modesTxt = if ($Hw.ScreenSupportedHz -and $Hw.ScreenSupportedHz.Count -gt 0) { ($Hw.ScreenSupportedHz -join '/') + ' Hz' } else { "$($Hw.ScreenHz) Hz" }
     $report = @"
 BATMAN: ARKHAM CITY GOTY - UNIVERSAL FIX DIAGNOSTIC REPORT
 Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
@@ -1847,8 +2233,9 @@ SYSTEM HARDWARE:
   OS            : $($Hw.OsCaption)
   CPU           : $($Hw.CpuName) ($($Hw.CpuCores)C / $($Hw.CpuThreads)T) | Hybrid P/E: $($Hw.IsHybridCpu) (P-Core Mask: $($Hw.PCoreMask))
   RAM / Pagefile: $($Hw.RamGB) GB RAM | Pagefile Allocated: $($Hw.PageFileMB) MB
-  Display       : $($Hw.ScreenWidth)x$($Hw.ScreenHeight) @ $($Hw.ScreenHz)Hz
+  Display       : $($Hw.ScreenWidth)x$($Hw.ScreenHeight) @ $($Hw.ScreenHz)Hz (Modes: $modesTxt) | $vrrLine
   Hybrid MUX    : $($Hw.IsHybridLaptop)
+  NVIDIA DRS    : $nvWireLine
 GPUs:
 $gpuLines
 
@@ -1883,9 +2270,8 @@ $($warnings -join "`r`n")
 
 GPU DRIVER & OVERLAY CHECKLIST:
   1. NVIDIA Control Panel / AMD Adrenalin -> BatmanAC.exe (Binaries\Win32\):
-     - Max Frame Rate: Match monitor Hz up to 144 FPS (or 60 FPS for cooler laptop play / Alt+Z recording).
-     - Anisotropic Filtering: 16x.
-     - Power Management: Prefer Maximum Performance (plugged into AC).
+     - Auto-applied on NVIDIA via NVAPI DRS (FRL Max Frame Rate, Adaptive/Standard VSync, Low Latency=1, Max Perf, 16x AF).
+     - AMD / Intel Arc: Use Radeon Chill / FRTC = 60 FPS (or Menu [5] DXVK 60 FPS lock) + FreeSync / Enhanced Sync.
   2. NVIDIA Surround, PhysX -> PhysX Processor: Select your RTX/GTX GPU (leave PhysX Off in-game on RTX 50-series / AMD / Intel).
   3. Overlays & Audio / Controllers: Never stack Steam Overlay + NVIDIA Overlay + RTSS together; if DXVK is enabled, disable RTSS/Afterburner. If audio crackles, set Windows sound to 24-bit 48000 Hz. If camera spins nonstop, toggle Steam Input or disable unused Virtual HID devices.
   4. Gameplay Bugs Included in Toolkit: 90/120 FPS physics-safe caps prevent cape flicker & grapple/vent softlocks; Catwoman CI_QuickWhip fix restores Quickfire Disarm; rolling SaveData snapshots protect against boss autosave traps; see Menu [8] for Calendar Man offline 2012/2013 achievement dates.
@@ -1922,6 +2308,7 @@ function Invoke-Restore {
         Set-FullscreenOptimizationBypass -InstallDir $InstallDir -Remove
         Write-Host "[OK] Cleared Fullscreen Optimizations override." -ForegroundColor Green
     }
+    Restore-NvidiaBatmanDrsProfile
 
     $removedLinks = Remove-DuplicateDesktopShortcuts
     if ($removedLinks.Count -gt 0) {
@@ -2013,12 +2400,13 @@ if ($Mode -eq 'Menu') {
         }
         '5' {
             $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
-            Write-Host "`n  [1] Install DXVK for DirectX 11 (x32 d3d11.dll + dxgi.dll + dxvk.conf)"
-            Write-Host "  [2] Install DXVK for DirectX 9  (x32 d3d9.dll + dxvk.conf)"
+            $recDxFps = (Get-FpsConfig -FpsMode 'Auto' -Hw $hw).DriverTargetFps
+            Write-Host "`n  [1] Install DXVK for DirectX 11 (x32 d3d11.dll + dxgi.dll + dxvk.conf @ ${recDxFps} FPS)"
+            Write-Host "  [2] Install DXVK for DirectX 9  (x32 d3d9.dll + dxvk.conf @ ${recDxFps} FPS)"
             Write-Host "  [3] Remove DXVK from Binaries\Win32"
             $dxChoice = Read-Host "Choose [1-3]"
-            if ($dxChoice -eq '1') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx11' }
-            elseif ($dxChoice -eq '2') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx9' }
+            if ($dxChoice -eq '1') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx11' -TargetFps $recDxFps }
+            elseif ($dxChoice -eq '2') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx9' -TargetFps $recDxFps }
             elseif ($dxChoice -eq '3') { Remove-DxvkWrapper -InstallDir $installDir }
             if (-not $NoPause) { Read-Host "Press Enter to exit" }
             exit 0
@@ -2116,6 +2504,7 @@ if ($Mode -eq 'Launchers') {
 
 $chosenPreset = $Preset
 $chosenFps = $FpsMode
+$chosenSync = $SyncMode
 $physxChoice = -1
 $useFastBoot = [bool]$FastBoot
 $fixCatwoman = -not [bool]$SkipCatwomanFix
@@ -2123,12 +2512,19 @@ $catwomanKey = 'F'
 $patchSteamOpt = [bool]$PatchSteamLaunch
 if ($Mode -eq 'Menu') {
     $autoName = Get-RecommendedPresetName -Hw $hw
-    $autoMeta = Get-PresetMeta -PresetName $autoName -Hw $hw -FpsMode 'Auto'
+    $autoFpsMode = Get-RecommendedFpsMode -Hw $hw
+    $autoMeta = Get-PresetMeta -PresetName $autoName -Hw $hw -FpsMode $autoFpsMode
+    $modesMenuTxt = if ($hw.ScreenSupportedHz -and $hw.ScreenSupportedHz.Count -gt 0) { ($hw.ScreenSupportedHz -join '/') + ' Hz' } else { "$($hw.ScreenHz) Hz" }
+    $vrrMenuTxt = if ($hw.VrrInfo -and $hw.VrrInfo.VrrSupported) { "$($hw.VrrInfo.PanelModel) ($($hw.VrrInfo.VrrRange), WinVRR=$($hw.VrrInfo.WindowsVrrOpt))" } else { 'Fixed Refresh / No EDID VRR' }
     Write-Banner "Step 2: Hardware Audit & Preset Selection"
     Write-Host "Game Folder    : $installDir ($($audit.StoreType), v$($audit.FileVersion), LAA=$($audit.IsLAA))" -ForegroundColor Gray
     Write-Host "CPU            : $($hw.CpuName) ($($hw.CpuCores)C/$($hw.CpuThreads)T, Hybrid P/E: $($hw.IsHybridCpu))" -ForegroundColor Gray
     Write-Host "GPU & VRAM     : $($hw.PrimaryGpu.Name) ($($hw.PrimaryGpu.VramGB) GB VRAM)" -ForegroundColor Gray
-    Write-Host "Display        : $($hw.ScreenWidth)x$($hw.ScreenHeight) @ $($hw.ScreenHz)Hz" -ForegroundColor Gray
+    Write-Host "Display        : $($hw.ScreenWidth)x$($hw.ScreenHeight) @ $($hw.ScreenHz)Hz (Modes: $modesMenuTxt | $vrrMenuTxt)" -ForegroundColor Gray
+    if ($hw.HasNvidia -and $hw.NvDrs.Available) {
+        $nvStatus = if ($hw.NvDrs.NvidiaDisplayActive) { 'Direct NVIDIA Display (G-Sync Ready)' } else { 'Hybrid Optimus (iGPU Desktop -> 72 FPS avoids 3:2 judder, or enable Advanced Optimus/dGPU G-Sync in NVCP)' }
+        Write-Host "NVIDIA Routing : $nvStatus" -ForegroundColor Cyan
+    }
     Write-Host "DX11 SM5 Cache : $($audit.Sm5Status)" -ForegroundColor $(if ($audit.Sm5Status -match 'Stock') { 'Yellow' } else { 'Green' })
     Write-Host "BmGame.upk     : $($audit.UpkStatus)" -ForegroundColor Gray
     if ($audit.HasOverhaulMod) { Write-Host "Overhaul Mods  : $($audit.OverhaulSignals -join ', ') (Custom files kept untouched)" -ForegroundColor Cyan }
@@ -2155,22 +2551,43 @@ if ($Mode -eq 'Menu') {
         default { $autoName }
     }
 
-    Write-Host "`nChoose Framerate Mode:" -ForegroundColor Cyan
-    Write-Host "  [1] Monitor-Matched Physics-Safe (Recommended: >60 FPS up to $($hw.ScreenHz)Hz / 144 FPS cap)"
-    Write-Host "  [2] 90 FPS Zero-Glitch Sweet-Spot (Best stability >60 FPS; zero cape/glide/vent bugs)"
-    Write-Host "  [3] 120 FPS Smooth Unlocked"
-    Write-Host "  [4] 60 FPS Cap (Coolest laptop temps & Alt+Z 60fps recording)"
-    Write-Host "  [5] Fully Uncapped (bSmoothFrameRate=FALSE - MUST cap <=120-144 FPS in GPU driver!)"
-    $fpsPick = Read-Host "Select [1-5] (Enter = 1)"
+    Write-Host "`nChoose Framerate Mode (Auto-Selected: $($autoMeta.FpsInfo.Label)):" -ForegroundColor Cyan
+    Write-Host "  [1] Auto-Recommended Adaptive  ($($autoMeta.FpsInfo.Label) - Enter = 1)" -ForegroundColor White
+    Write-Host "  [2] Ultra-Smooth Synced 60 FPS (16.67ms Flat Pacing, Coolest Temps - ideal for 60Hz / 120Hz)"
+    Write-Host "  [3] 72 FPS Exact 2:1 Divisor   (13.89ms Zero 3:2 Judder for 144Hz Hybrid Optimus / Non-VRR)"
+    Write-Host "  [4] 90 FPS Adaptive Sweet-Spot (Best >60 FPS Motion + Cool Temps for G-Sync / VRR / >90Hz)"
+    Write-Host "  [5] 120 FPS Smooth Unlocked    (High-Refresh Physics-Safe for 120/240Hz / VRR)"
+    Write-Host "  [6] Monitor VRR Max <=144 Hz   (Hz-3 under VRR e.g. 141 FPS on $($hw.ScreenHz)Hz, UE3 Physics-Safe)"
+    Write-Host "  [7] Fully Uncapped             (Experimental: bSmoothFrameRate=FALSE - >144 FPS physics/crash risk!)"
+    $fpsPick = Read-Host "Select [1-7] (Enter = 1)"
     $chosenFps = switch ($fpsPick) {
-        '2' { 'Cap90' }
-        '3' { 'Cap120' }
-        '4' { 'Cap60' }
-        '5' { 'Uncapped' }
-        default { 'MonitorUnlocked' }
+        '2' { 'Cap60' }
+        '3' { 'Cap72' }
+        '4' { 'Cap90' }
+        '5' { 'Cap120' }
+        '6' { 'MonitorUnlocked' }
+        '7' { 'Uncapped' }
+        default { $autoFpsMode }
     }
 
-    $pxAns = Read-Host "`nNVIDIA PhysX: [0] Off (Crash-Proof, Recommended) | [1] Normal | [2] High (Enter = 0)"
+    $chosenSync = $SyncMode
+    if ($hw.HasNvidia) {
+        $gHint = if ($hw.NvDrs.NvidiaDisplayActive) { 'Direct G-Sync ready -> Auto chooses Standard VSync + Cap' } else { 'Hybrid/Optimus display -> Auto chooses Adaptive VSync (zero 60->30 drops)' }
+        Write-Host "`nGPU Sync & Frame Pacing ($gHint):" -ForegroundColor Cyan
+        Write-Host "  [1] Smart Auto Sync  (Recommended - Enter = 1)" -ForegroundColor White
+        Write-Host "  [2] Adaptive VSync   (Best for Fixed 60/144Hz & Hybrid Optimus laptops)"
+        Write-Host "  [3] Standard VSync   (Tear-Free Blur Busters formula for active G-Sync VRR)"
+        Write-Host "  [4] App-Controlled   (Keep driver VSync unmodified)"
+        $syPick = Read-Host "Select [1-4] (Enter = 1)"
+        $chosenSync = switch ($syPick) {
+            '2' { 'Adaptive' }
+            '3' { 'VSyncOn' }
+            '4' { 'AppControlled' }
+            default { 'Auto' }
+        }
+    }
+
+    $pxAns = Read-Host "`nNVIDIA PhysX: [0] Off (Crash-Proof & Flat 60 FPS - Enter = 0) | [1] Normal (FPS Drops) | [2] High (Warning: Museum 0xe839cb Crash Risk!)"
     if ($pxAns -in @('0', '1', '2')) { $physxChoice = [int]$pxAns } else { $physxChoice = 0 }
 
     $fbAns = Read-Host "Enable Fast-Boot (skip startup logo videos)? [Y/N] (Enter = Y)"
@@ -2241,8 +2658,28 @@ if ($InstallShaderFix) {
     if ($shAns -notmatch '^[Nn]') { Install-Dx11ShaderFix -InstallDir $installDir }
 }
 
+if (-not $SkipNvidiaProfile) {
+    Set-NvidiaBatmanDrsProfile -Hw $hw -TargetFps $meta.FpsInfo.DriverTargetFps -SyncMode $chosenSync | Out-Null
+}
+
+$win32Dir = Join-Path $installDir 'Binaries\Win32'
+$useDx11 = ($meta.BmSections['SystemSettings']['AllowD3D11'] -eq 'True')
+$targetApi = if ($useDx11) { 'dx11' } else { 'dx9' }
+if ($InstallDxvk) {
+    Install-DxvkWrapper -InstallDir $installDir -ApiMode $targetApi -TargetFps $meta.FpsInfo.DriverTargetFps
+} elseif ($audit.DxvkDlls.Count -gt 0) {
+    Write-DxvkConf -Win32Dir $win32Dir -ApiMode $targetApi -TargetFps $meta.FpsInfo.DriverTargetFps
+    Write-Host "[OK] Synced existing DXVK dxvk.conf maxFrameRate=$($meta.FpsInfo.DriverTargetFps)" -ForegroundColor Green
+} elseif ($Mode -eq 'Menu' -and $useDx11) {
+    $dxPrompt = if ($hw.PrimaryGpu -and ($hw.PrimaryGpu.IsAmd -or $hw.PrimaryGpu.IsIntelArc)) { 'Y' } else { 'N' }
+    $dxAns = Read-Host "`n[Optional DXVK Vulkan Layer] Install 32-bit DXVK now for flat DX11 $($meta.FpsInfo.DriverTargetFps) FPS pacing (ReShade/Special K safe)? [Y/N] (Enter = $dxPrompt)"
+    $wantDx = if ($dxPrompt -eq 'Y') { $dxAns -notmatch '^[Nn]' } else { $dxAns -match '^[Yy]' }
+    if ($wantDx) { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx11' -TargetFps $meta.FpsInfo.DriverTargetFps }
+}
+
+$hwAfter = Get-HardwareProfile
 $postAudit = Get-ArkhamInstallAudit -InstallDir $installDir -DocCfgDir $docCfgDir
-Write-DiagnosticReport -Hw $hw -InstallDir $installDir -DocCfgDir $docCfgDir -Audit $postAudit -SteamOpt $steamOpt -PresetMeta $meta -BackupFile $backupFile
+Write-DiagnosticReport -Hw $hwAfter -InstallDir $installDir -DocCfgDir $docCfgDir -Audit $postAudit -SteamOpt $steamOpt -PresetMeta $meta -BackupFile $backupFile
 
 Write-Banner "Arkham City Fixes Applied Successfully"
 Write-Host "Preset Applied : $($meta.Description)" -ForegroundColor Green

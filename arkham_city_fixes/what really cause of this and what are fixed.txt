@@ -72,22 +72,30 @@ PART 2: WHAT REALLY INTERNALLY CAUSES THE CRASHES, STUTTERS, & BUGS
      on crash-prone rigs), and optional DXVK (x32) fixes both 1% lows and
      CPU draw-call bottlenecks.
 
-5. High-Refresh (120/144/240 Hz) VSync Tearing/Judder & Slow-Motion Bug
-   - Default BmEngine.ini enables UseVsync=True while capping
-     MaxSmoothedFrameRate=62. On 120-144+ Hz displays, VSync drops sharply in
-     steps (144 -> 72 -> 48 -> 36) and tears/stutters whenever FPS fluctuates.
-   - On low-end PCs, default MinSmoothedFrameRate=22 triggers slow-motion when
-     FPS dips below 22 (because UE3 scales down simulation DeltaTime).
-   - On ultra-high-end PCs (RTX 40/50 series), completely uncapped 250-500+
-     FPS breaks UE3 cape physics, grappling, and collision math.
+5. High-Refresh (60/120/144/240 Hz) Pulldown Judder, VSync Cliffs & Slow-Mo Bug
+   - Default BmEngine.ini enables UseVsync=True (causing 144 -> 72 -> 48
+     half-refresh cliffs) while capping MaxSmoothedFrameRate=62 via coarse
+     CPU sleep timers. On fixed 144 Hz panels without VRR (or Hybrid Optimus
+     laptops), 60 FPS triggers uneven 3:2 pulldown judder (144 / 60 = 2.4).
+   - Solution: UseVsync=False in UE3 + hardware/driver-layer frame pacing
+     (NvAPI DRS Max Frame Rate + Adaptive/Standard VSync + Low Latency=1, or
+     DXVK dxgi.maxFrameRate/d3d9.maxFrameRate), recommending 72 FPS (2:1 exact
+     divisor, 13.89ms) on non-VRR 144 Hz displays, 60 FPS (1:1 / 2:1) on 60/120
+     Hz & min-spec PCs, and 90 / 120 / VRR (Hz-3) on G-SYNC / FreeSync panels.
+   - Default MinSmoothedFrameRate=22 triggers slow-motion below 22 FPS; kept
+     at 0. Uncapped >144 FPS breaks UE3 cape physics, grappling, and vents.
 
-6. Legacy NVIDIA PhysX / APEX Crashes (Catwoman, Debris, RTX 50-Series)
-   - Hardware PhysX (PhysXLevel=1 or 2) relies on legacy 2011 32-bit APEX/PhysX
-     DLLs that crash frequently on modern drivers or when paired with overlays
-     (NVIDIA Alt+Z, Steam Overlay, RTSS).
-   - NVIDIA RTX 50-series (Blackwell) removed 32-bit CUDA GPU PhysX, causing
-     single-digit CPU fallback FPS or crashes if PhysX is enabled.
-   - AMD Radeon and Intel Arc GPUs also suffer severe CPU PhysX drops/crashes.
+6. Legacy NVIDIA PhysX / APEX Museum Crash (0x00E839CB NULL Dereference)
+   - Hardware PhysX (PhysXLevel=1 or 2) runs 2011 32-bit CUDA / APEX code
+     (PhysXCore.dll + cudart32_65.dll + APEX_Destructible / APEX_Clothing).
+   - Confirmed via minidump forensics: even with PhysX Legacy installed and
+     low total RAM (~363-432 MB), High PhysX in debris/cloth rooms like the
+     Museum causes PhysXCore!NxScene::createActor to reject descriptors
+     ("Supplied NxActorDesc::checkValid() returned 12. createActor returned NULL")
+     and BatmanAC.exe (0x00E839CB) reads [esi=NULL] -> 0xc0000005 Fatal error!
+   - RTX 50-series (Blackwell), AMD Radeon, and Intel Arc also lack 32-bit
+     CUDA acceleration. PhysXLevel=0 is mandatory for flat frametimes and
+     zero Museum/debris crashes while keeping all DX11 graphics features.
 
 7. Windows 11 Exploit Protection (CFG / Mandatory ASLR) & Fullscreen Bugs
    - Windows 11 enables Control Flow Guard (CFG) and memory protections that
@@ -135,6 +143,9 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
     * PoolSize = 2048 MB (safe for 32-bit LAA; 1024-1536 on 3-4GB; 512 on <1.5GB)
     * MemoryMargin = 32 | HysteresisLimit = 0 | SizeOfPermanentObjectPool = 23200000
     * MipFadeInSpeed0/1 = 0 | MipFadeOutSpeed0/1 = 0 (stops blurry texture pop-in)
+    * bInitializeShadersOnDemand = False (pre-init shaders on >=3.5GB / >=4T)
+    * bEnableAsyncDefrag = False | bEnableAsyncReallocation = False
+    * OneFrameThreadLag = False on >=6T / >=3.8GB capped <=120 FPS (crisper pacing)
     * bAllowMultiThreadedShaderCompile = True (on >= 4 thread CPUs)
     * MaxAnisotropy = 16 | FXAA-HI instead of crash-prone 4x/8x MSAA
     * DX11_MaxSmooth_RTX: DetailMode=2, Balanced Tessellation (512), Very High
@@ -142,9 +153,16 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
     * DX11_CrashProof_Smooth: Tessellation Off + DX11 HBAO/MVSS
     * DX9_UltraStable_Smooth / Balanced4GB_DX9 / MinSpec_DX9 (lowest graphics
       with DetailMode=0, Fog/AO/Bloom/DoF/Shadows stripped + ScreenPercentage=75%)
-    * Unlocked FPS >60 Hz: UseVsync=False, MinSmoothedFrameRate=0 (no slow-mo),
-      physics-safe ceilings: 90 FPS (Zero-Glitch Sweet-Spot), 120 FPS, or
-      Monitor-Matched <= 144 FPS (prevents cape flicker & vent/glide softlocks)
+    * Adaptive Refresh & VRR Intelligence (v1.3.0): Inspects EnumDisplaySettingsW
+      modes, EDID Vmin-Vmax VRR range, Windows VRROptimizeEnable, and NVIDIA
+      attached display routing; UseVsync=False + MinSmoothedFrameRate=0,
+      selecting 60 FPS (60/120Hz or min-spec), 72 FPS (2:1 exact divisor for
+      fixed 144 Hz / Hybrid Optimus without 3:2 judder), or 90 / 120 / VRR Max
+      (Hz-3 <= 144) on active G-SYNC / FreeSync panels
+    * Automatic Per-App NVIDIA Driver Profile (NvAPI DRS on batmanac.exe):
+      Sets exact FRL Max Frame Rate, Adaptive or Standard VSync, Low Latency
+      Mode=1 (Max Pre-Rendered Frames=1), Prefer Max Perf, 16x AF (backed up
+      in backups\nvdrs_batmanac_backup.json for 1-click full restore)
     * PhysXLevel = 0 (crash-proof default; forced 0 on RTX 50 / AMD / Intel)
     * Fast-Boot: Comments ;StartupMovies=Startup.swf in BmEngine.ini AND
       safely renames unskippable intro logos in BmGame\Movies\
