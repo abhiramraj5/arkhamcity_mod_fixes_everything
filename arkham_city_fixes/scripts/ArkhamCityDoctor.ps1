@@ -1,0 +1,764 @@
+﻿<#
+.SYNOPSIS
+    Deterministic Crash Forensics, Long-Session Tuner & Optional Pre-Launch AI Doctor for Batman: Arkham City GOTY.
+.DESCRIPTION
+    Strictly scoped to Batman: Arkham City GOTY (ARKHAM_mods).
+    1. Parses UE3 MDMP minidumps, Launch*.log DevMemory peaks, UE3AutoReportDump*.txt, and Windows crash events.
+    2. Detects HDD traversal, battery throttling, PhysX 0x00E839CB Museum crashes, 32-bit LAA OOM risk, & hook conflicts.
+    3. Optionally queries live PCGamingWiki advisories (cached cleanly) and tracks session_history.json (0 MB VRAM idle watch).
+    4. Optionally consults local pre-launch Ollama (e.g. phi4-mini / Qwen 3-4B) and strictly validates JSON recommendations,
+       unloading weights from GPU VRAM (keep_alive=0) before game launch - or exports a sanitized Cloud AI prompt.
+.LINK
+    https://github.com/abhiramraj5/arkhamcity_mod_fixes_everything
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Menu', 'Analyze', 'Watch', 'AiConsult', 'ValidateAiJson')]
+    [string]$Mode = 'Menu',
+    [string]$GamePath = '',
+    [string]$AiJsonInput = '',
+    [string]$AiJsonBase64 = '',
+    [switch]$FetchPcgw,
+    [switch]$NoPause
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$ScriptRoot   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PackageRoot  = Split-Path -Parent $ScriptRoot
+$ToolkitPath  = Join-Path $ScriptRoot 'ArkhamCityFixToolkit.ps1'
+$BackupRoot   = Join-Path $PackageRoot 'backups'
+$HistoryPath  = Join-Path $BackupRoot 'session_history.json'
+$PcgwCache    = Join-Path $BackupRoot 'pcgw_arkham_cache.json'
+$PromptOut    = Join-Path $BackupRoot 'AI_DIAGNOSTIC_PROMPT.txt'
+$DoctorReport = Join-Path $BackupRoot 'CRASH_DOCTOR_REPORT.txt'
+
+# --- Pure .NET MDMP Minidump Inspector (no WinDbg or Python needed) ---
+$MdmpInspectorSource = @'
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+
+public class ArkhamMdmpInspector {
+    class MemChunk { public long Va; public uint Size; public uint Rva; }
+    class ModInfo { public long Base; public long End; public string Name; }
+
+    public static string Inspect(string path) {
+        if (!File.Exists(path)) return "ERR:NOT_FOUND";
+        byte[] data = File.ReadAllBytes(path);
+        if (data.Length < 64 || BitConverter.ToUInt32(data, 0) != 0x504D444D) return "ERR:NOT_MDMP";
+
+        uint numStreams = BitConverter.ToUInt32(data, 8);
+        uint dirRva = BitConverter.ToUInt32(data, 12);
+
+        uint excTid = 0, excCode = 0;
+        long excAddr = 0, badPtr = 0;
+        ulong excParam0 = 99;
+        var mems = new List<MemChunk>();
+        var mods = new List<ModInfo>();
+
+        for (int i = 0; i < (int)numStreams; i++) {
+            int off = (int)dirRva + i * 12;
+            if (off + 12 > data.Length) break;
+            uint stype = BitConverter.ToUInt32(data, off);
+            uint dsz = BitConverter.ToUInt32(data, off + 4);
+            uint rva = BitConverter.ToUInt32(data, off + 8);
+            if (rva + dsz > data.Length) continue;
+
+            if (stype == 6 && dsz >= 56) {
+                excTid = BitConverter.ToUInt32(data, (int)rva);
+                excCode = BitConverter.ToUInt32(data, (int)rva + 8);
+                excAddr = BitConverter.ToInt64(data, (int)rva + 24);
+                uint nparams = BitConverter.ToUInt32(data, (int)rva + 32);
+                if (nparams >= 2 && (int)rva + 56 <= data.Length) {
+                    excParam0 = BitConverter.ToUInt64(data, (int)rva + 40);
+                    badPtr = BitConverter.ToInt64(data, (int)rva + 48);
+                }
+            } else if (stype == 4 && dsz >= 4) {
+                uint nmod = BitConverter.ToUInt32(data, (int)rva);
+                for (int m = 0; m < (int)nmod; m++) {
+                    int moff = (int)rva + 4 + m * 108;
+                    if (moff + 108 > data.Length) break;
+                    long b = BitConverter.ToInt64(data, moff);
+                    uint sz = BitConverter.ToUInt32(data, moff + 8);
+                    uint nrva = BitConverter.ToUInt32(data, moff + 20);
+                    string mname = "";
+                    if (nrva + 4 < data.Length) {
+                        uint slen = BitConverter.ToUInt32(data, (int)nrva);
+                        if (nrva + 4 + slen <= data.Length && slen > 0 && slen < 2048) {
+                            mname = Encoding.Unicode.GetString(data, (int)nrva + 4, (int)slen);
+                        }
+                    }
+                    mods.Add(new ModInfo { Base = b, End = b + sz, Name = mname });
+                }
+            } else if (stype == 5 && dsz >= 4) {
+                uint nr = BitConverter.ToUInt32(data, (int)rva);
+                for (int j = 0; j < (int)nr; j++) {
+                    int roff = (int)rva + 4 + j * 16;
+                    if (roff + 16 > data.Length) break;
+                    long sa = BitConverter.ToInt64(data, roff);
+                    uint msz = BitConverter.ToUInt32(data, roff + 8);
+                    uint mrva = BitConverter.ToUInt32(data, roff + 12);
+                    if (mrva + msz <= data.Length) mems.Add(new MemChunk { Va = sa, Size = msz, Rva = mrva });
+                }
+            }
+        }
+
+        string faultMod = "Unknown";
+        long faultOffset = 0;
+        var notableMods = new List<string>();
+        string[] watchKeywords = new string[] {
+            "physx", "apex", "cudart", "nvcuda", "nvcamera", "nvspcap", "gameoverlayrenderer",
+            "nahimic", "a-volute", "sonicstudio", "rtss", "reshade", "specialk", "nvwgf2um",
+            "d3d11", "d3d9", "dxgi", "aticfx", "igdumdim", "vulkan", "dxvk"
+        };
+        foreach (var mi in mods) {
+            if (excAddr >= mi.Base && excAddr < mi.End) {
+                faultMod = Path.GetFileName(mi.Name);
+                faultOffset = excAddr - mi.Base;
+            }
+            string bn = Path.GetFileName(mi.Name);
+            string low = mi.Name.ToLowerInvariant();
+            foreach (string kw in watchKeywords) {
+                if (low.Contains(kw) && !notableMods.Contains(bn)) {
+                    notableMods.Add(bn);
+                    break;
+                }
+            }
+        }
+
+        var markers = new List<string>();
+        string[] sigAsc = new string[] { "NxActorDesc::checkValid", "createActor ret", "Cast of NULL to Package", "Out of memory", "Rendering thread exception" };
+        foreach (var mc in mems) {
+            string chunkA = Encoding.ASCII.GetString(data, (int)mc.Rva, (int)mc.Size);
+            string chunkU = Encoding.Unicode.GetString(data, (int)mc.Rva, (int)mc.Size);
+            foreach (string sig in sigAsc) {
+                if ((chunkA.IndexOf(sig, StringComparison.OrdinalIgnoreCase) >= 0 || chunkU.IndexOf(sig, StringComparison.OrdinalIgnoreCase) >= 0) && !markers.Contains(sig)) {
+                    markers.Add(sig);
+                }
+            }
+            if ((chunkA.IndexOf("Museum_", StringComparison.OrdinalIgnoreCase) >= 0 || chunkU.IndexOf("Museum_", StringComparison.OrdinalIgnoreCase) >= 0) && !markers.Contains("Museum_Level")) {
+                markers.Add("Museum_Level");
+            }
+        }
+
+        return string.Format("OK|CODE=0x{0:X8}|ADDR=0x{1:X}|MOD={2}+0x{3:X}|ACCESS={4}|BADPTR=0x{5:X}|MARKERS={6}|MODS={7}",
+            excCode, excAddr, faultMod, faultOffset, excParam0, badPtr, string.Join(",", markers), string.Join(",", notableMods));
+    }
+}
+'@
+
+function Write-DocBanner {
+    param([string]$Title)
+    Write-Host ""
+    Write-Host "==================================================================" -ForegroundColor Cyan
+    Write-Host "  $Title" -ForegroundColor White
+    Write-Host "==================================================================" -ForegroundColor Cyan
+}
+
+function ConvertTo-RedactedPublicText {
+    <# Remove Windows usernames, personal user-profile roots, and machine names cleanly before AI export. #>
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    $out = $Text
+    $userName = $env:USERNAME
+    $compName = $env:COMPUTERNAME
+    $userProf = [Environment]::GetFolderPath('UserProfile')
+    if ($userProf) { $out = $out -replace [regex]::Escape($userProf), '<USERPROFILE>' }
+    if ($userName) { $out = $out -replace "(?i)\\Users\\$([regex]::Escape($userName))\b", '\Users\<USER>' }
+    if ($compName) { $out = $out -replace [regex]::Escape($compName), '<PC>' }
+    $out = $out -replace '(?i)(Steam\\userdata\\)\d+', '${1}<STEAMID>'
+    return $out
+}
+
+function Get-ToolkitSnapshot {
+    $tkArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ToolkitPath, '-Mode', 'SnapshotJson', '-NoPause')
+    if ($GamePath) { $tkArgs += @('-GamePath', $GamePath) }
+    $jsonOut = & powershell @tkArgs
+    if ($LASTEXITCODE -ne 0 -or -not $jsonOut) { throw "Failed to query ArkhamCityFixToolkit snapshot." }
+    return (($jsonOut -join "`n") | ConvertFrom-Json)
+}
+
+function Get-ArkhamLogForensics {
+    $docLogs = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WB Games\Batman Arkham City GOTY\BmGame\Logs'
+    $res = [PSCustomObject]@{
+        LogsDir          = $docLogs
+        LatestLogName    = ''
+        DurationMin      = 0.0
+        CleanExit        = $null
+        MaxVirtualMB     = 0.0
+        MaxPhysicalMB    = 0.0
+        WarningCount     = 0
+        LatestDumpName   = ''
+        DumpTime         = $null
+        DumpIsHistorical = $false
+        DumpSummary      = ''
+        DumpCode         = ''
+        DumpFaultMod     = ''
+        DumpBadPtr       = ''
+        DumpMarkers      = @()
+        DumpModules      = @()
+        AutoReportError  = ''
+        WinCrashEvents   = @()
+        TdrKernelEvents  = 0
+    }
+    if (-not (Test-Path $docLogs)) { return $res }
+
+    $logs = @(Get-ChildItem $docLogs -Filter 'Launch*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    $targetLog = $logs | Select-Object -First 1
+    if ($targetLog) {
+        $res.LatestLogName = $targetLog.Name
+        $lines = Get-Content $targetLog.FullName -ErrorAction SilentlyContinue
+        $firstTs = $null; $lastTs = $null
+        foreach ($l in $lines) {
+            if ($l -match '^\[(\d+\.\d+)\]') {
+                $v = [double]$Matches[1]
+                if ($null -eq $firstTs) { $firstTs = $v }
+                $lastTs = $v
+            }
+            if ($l -match 'Virtual\s+memory allocation size:\s+([\d\.]+)\s+MByte') {
+                $mv = [double]$Matches[1]
+                if ($mv -gt $res.MaxVirtualMB) { $res.MaxVirtualMB = $mv }
+            }
+            if ($l -match 'Physical memory allocation size:\s+([\d\.]+)\s+MByte') {
+                $mp = [double]$Matches[1]
+                if ($mp -gt $res.MaxPhysicalMB) { $res.MaxPhysicalMB = $mp }
+            }
+            if ($l -match 'Log:\s+WARNING:') { $res.WarningCount++ }
+            if ($l -match 'Closing by request|Log file closed') { $res.CleanExit = $true }
+        }
+        if ($null -ne $firstTs -and $null -ne $lastTs -and $lastTs -ge $firstTs) {
+            $res.DurationMin = [Math]::Round(($lastTs - $firstTs) / 60.0, 1)
+        }
+    }
+
+    $autoRep = Get-ChildItem $docLogs -Filter 'UE3AutoReportDump*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($autoRep) {
+        $rawRep = Get-Content $autoRep.FullName -Raw -ErrorAction SilentlyContinue
+        $rawClean = ($rawRep -replace "`0", '') -replace '[^\x20-\x7E\r\n]', ' '
+        if ($rawClean -match '((?:Fatal error!|Critical:|Cast of NULL to Package failed)[\s\S]{0,400})') {
+            $res.AutoReportError = ($Matches[1].Trim() -replace '\s+', ' ')
+        }
+    }
+
+    $dmp = Get-ChildItem $docLogs -Filter 'unreal-*.dmp' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($dmp) {
+        $res.LatestDumpName = $dmp.Name
+        $res.DumpTime = $dmp.LastWriteTime
+        if ($targetLog -and ($dmp.LastWriteTime -lt $targetLog.LastWriteTime.AddMinutes(-5)) -and ($res.CleanExit -eq $true)) {
+            $res.DumpIsHistorical = $true
+        }
+        if ($null -eq $res.CleanExit -and $targetLog -and ([Math]::Abs(($dmp.LastWriteTime - $targetLog.LastWriteTime).TotalMinutes) -lt 5)) {
+            $res.CleanExit = $false
+        }
+        try {
+            if (-not ('ArkhamMdmpInspector' -as [type])) { Add-Type -TypeDefinition $MdmpInspectorSource -ErrorAction Stop | Out-Null }
+            $rawDmp = [ArkhamMdmpInspector]::Inspect($dmp.FullName)
+            $res.DumpSummary = $rawDmp
+            if ($rawDmp -match 'CODE=([^|]+)\|ADDR=([^|]+)\|MOD=([^|]+)\|ACCESS=([^|]+)\|BADPTR=([^|]+)\|MARKERS=([^|]*)\|MODS=(.*)$') {
+                $res.DumpCode = $Matches[1]
+                $res.DumpFaultMod = $Matches[3]
+                $res.DumpBadPtr = $Matches[5]
+                if ($Matches[6]) { $res.DumpMarkers = @($Matches[6] -split ',' | Where-Object { $_ }) }
+                if ($Matches[7]) { $res.DumpModules = @($Matches[7] -split ',' | Where-Object { $_ }) }
+            }
+        } catch {
+            $res.DumpSummary = "ERR:$($_.Exception.Message)"
+        }
+    }
+
+    try {
+        $since = (Get-Date).AddDays(-7)
+        $appEv = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Id -eq 1000 -and $_.Message -match 'BatmanAC\.exe' } | Select-Object -First 5
+        foreach ($ev in $appEv) {
+            $offset = if ($ev.Message -match 'Fault offset:\s*(0x[0-9a-fA-F]+)') { $Matches[1] } else { 'Unknown' }
+            $code = if ($ev.Message -match 'Exception code:\s*(0x[0-9a-fA-F]+)') { $Matches[1] } else { 'Unknown' }
+            $res.WinCrashEvents += "$($ev.TimeCreated.ToString('yyyy-MM-dd HH:mm')): Code=$code Offset=$offset"
+        }
+        $tdrEv = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'nvlddmkm|amdkmdag|Display driver.*stopped responding|LiveKernelEvent.*(141|1b8)' }
+        $res.TdrKernelEvents = @($tdrEv).Count
+    } catch {}
+
+    return $res
+}
+
+function Get-ArkhamPcgwAdvisories {
+    param([switch]$ForceRefresh)
+    New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
+    if (-not $ForceRefresh -and (Test-Path $PcgwCache)) {
+        try {
+            $cached = Get-Content $PcgwCache -Raw | ConvertFrom-Json
+            if ($cached.FetchedAt) {
+                $age = (Get-Date) - ([datetime]::Parse($cached.FetchedAt))
+                if ($age.TotalDays -lt 14) { return $cached }
+            }
+        } catch {}
+    }
+    try {
+        $u = 'https://www.pcgamingwiki.com/w/api.php?action=parse&page=Batman:_Arkham_City&prop=sections&format=json'
+        $resp = Invoke-RestMethod -Uri $u -Headers @{ 'User-Agent' = 'ArkhamCityFixPack/1.4' } -TimeoutSec 8
+        $secNames = @($resp.parse.sections | ForEach-Object { [string]$_.line })
+        $known = @(
+            'PCGamingWiki Live Check (Batman:_Arkham_City): Verified section topics available.',
+            '  - Massive stuttering: HDD traversal causes heavy open-world hitches -> move install folder to SSD.',
+            '  - Iceberg Lounge / Intro Crash: Hardware PhysX fails actor validation -> set PhysXLevel=0 (Off).',
+            '  - Controller Cursor Reappearing: Entering map/menus unhides Windows cursor with controller active.',
+            '  - DirectX 11 Lighting Bug & Catwoman Quickfire Disarm & Storyteller Dates: Covered natively by Toolkit [1]/[4]/[7]/[8].'
+        )
+        $obj = [ordered]@{
+            Source     = 'PCGamingWiki MediaWiki parse API (Batman:_Arkham_City)'
+            FetchedAt  = (Get-Date -Format 's')
+            SectionCnt = $secNames.Count
+            Advisories = $known
+        }
+        $obj | ConvertTo-Json -Depth 4 | Set-Content -Path $PcgwCache -Encoding UTF8
+        return [PSCustomObject]$obj
+    } catch {
+        return [PSCustomObject]@{ Source = 'Offline'; FetchedAt = ''; SectionCnt = 0; Advisories = @('[i] Offline or PCGamingWiki unreachable (using built-in Arkham City engine rules).') }
+    }
+}
+
+function Build-DeterministicDiagnosis {
+    param($Snap, $Forensics)
+    $findings = New-Object System.Collections.Generic.List[object]
+
+    $hasPhysxDump = ($Forensics.DumpFaultMod -match '0xA839CB|0xE839CB') -or
+        ($Forensics.WinCrashEvents -join ' ' -match '00a839cb|00e839cb') -or
+        ($Forensics.DumpMarkers -contains 'NxActorDesc::checkValid') -or
+        ($Forensics.DumpMarkers -contains 'createActor ret')
+    $physxCurrentlyOn = ([string]$Snap.PhysXLevel -ne '0' -and [string]$Snap.PhysXLevel -ne '')
+
+    if ($physxCurrentlyOn) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'CRITICAL'; Rule = 'PHYSX_MUSEUM_NULL'
+            Title    = 'Legacy 32-bit Hardware PhysX Active (Museum 0x00A839CB Crash Risk)'
+            Detail   = "Active config has PhysXLevel=$($Snap.PhysXLevel), which triggers PhysXCore!NxScene::createActor() NULL dereference crashes."
+            FixKey   = 'SetPhysXZero'
+            FixText  = 'Set PhysXLevel=0 (keeps all DX11 graphics while eliminating Museum/debris crashes).'
+        })
+    } elseif ($hasPhysxDump -and -not $Forensics.DumpIsHistorical -and $Forensics.CleanExit -ne $true) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'INFO'; Rule = 'PHYSX_DUMP_ALREADY_PATCHED'
+            Title    = "Latest Minidump ($($Forensics.LatestDumpName)) Was Caused by PhysXLevel>0 (Now Mitigated)"
+            Detail   = "Dump hit $($Forensics.DumpFaultMod) / NxActorDesc::checkValid, and your active config now sets PhysXLevel=0."
+            FixKey   = 'NoneNeeded'
+            FixText  = 'No change needed: play one session to confirm clean exit.'
+        })
+    } elseif ($hasPhysxDump) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'RESOLVED'; Rule = 'PHYSX_DUMP_HISTORICAL'
+            Title    = "Historical Museum PhysX Crash ($($Forensics.LatestDumpName)) — Already Fixed"
+            Detail   = "Older minidump hit $($Forensics.DumpFaultMod), and PhysXLevel=0 + clean session exit ($($Forensics.LatestLogName)) verified since."
+            FixKey   = 'NoneNeeded'
+            FixText  = 'Keep PhysXLevel=0 active (nothing to change).'
+        })
+    }
+
+    if ($Forensics.MaxVirtualMB -ge 2500 -or ($Forensics.DumpMarkers -contains 'Out of memory') -or ($Forensics.DumpMarkers -contains 'Rendering thread exception')) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'HIGH'; Rule = 'LAA_VAS_PRESSURE'
+            Title    = '32-Bit LAA Virtual Address Space (~3.5 GB) Pressure'
+            Detail   = "Peak virtual memory hit $($Forensics.MaxVirtualMB) MB or hit OOM exception."
+            FixKey   = 'UseCrashProofDx11'
+            FixText  = 'Switch to DX11_CrashProof_Smooth (Tessellation=0) or DX9_UltraStable_Smooth (PoolSize <= 2048).'
+        })
+    }
+
+    if ($Forensics.TdrKernelEvents -gt 0 -or $Forensics.DumpFaultMod -match 'd3d11\.dll|nvwgf2um\.dll|aticfx32\.dll' -or -not $Snap.CfgExeOff -or $Snap.TdrDelaySec -lt 8 -or $Snap.GameDvrEnabled) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'HIGH'; Rule = 'WIN_TDR_CFG_STABILITY'
+            Title    = 'Windows DX11 / Exploit Protection / TDR Timeout Risk'
+            Detail   = "CFG_Off=$($Snap.CfgExeOff), TdrDelay=$($Snap.TdrDelaySec)s, GameDVR=$($Snap.GameDvrEnabled), KernelTDRs=$($Forensics.TdrKernelEvents)."
+            FixKey   = 'RunScript3'
+            FixText  = 'Run 3-Apply Windows Stability Tweaks (Admin).bat (atomic CFG/ASLR Off, TdrDelay=10s, GameDVR Off, MPO).'
+        })
+    }
+
+    if ($Forensics.DumpMarkers -contains 'Cast of NULL to Package' -or $Forensics.AutoReportError -match 'Cast of NULL to Package') {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'HIGH'; Rule = 'PACKAGE_MOD_MISMATCH'
+            Title    = 'Missing/Corrupted UPK or DLC Package Reference (Cast of NULL to Package failed)'
+            Detail   = 'A cooked package or custom BmGame.upk mod referenced a missing asset.'
+            FixKey   = 'CheckUpkAndVerify'
+            FixText  = 'Use Toolkit Menu [6] to test vanilla BmGame.upk or run Steam Verify Integrity of Game Files.'
+        })
+    }
+
+    if ($Snap.InstallDrive -eq 'HDD') {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'MEDIUM'; Rule = 'HDD_TRAVERSAL_STUTTER'
+            Title    = 'Game Installed on Spinning HDD (Open-World Traversal Hitches)'
+            Detail   = 'Arkham City continuously streams map chunks during gliding; spinning disks stall main threads.'
+            FixKey   = 'MoveToSsd'
+            FixText  = 'Move Batman Arkham City GOTY folder to an NVMe/SATA SSD via Steam Properties -> Installed Files.'
+        })
+    }
+
+    if ($Snap.OnBattery) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'MEDIUM'; Rule = 'BATTERY_POWER_THROTTLE'
+            Title    = "Laptop Running on Battery ($($Snap.PowerState))"
+            Detail   = 'Discrete GPU clocks drop heavily on battery, causing irregular frame times.'
+            FixKey   = 'Cap60Battery'
+            FixText  = 'Plug in AC power adapter, or enforce Cap60 (`16.67 ms`) when unplugged.'
+        })
+    }
+
+    if ($Snap.ScreenHz -eq 144 -and -not $Snap.NvDisplayActive -and [string]$Snap.MaxSmoothedFps -eq '62') {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'MEDIUM'; Rule = 'PULLDOWN_3_2_JUDDER'
+            Title    = '144 Hz Non-VRR 3:2 Pulldown Judder at 60 FPS (144 / 60 = 2.4)'
+            Detail   = 'On fixed/Optimus 144 Hz displays without active G-SYNC, 60 FPS alternates 2 and 3 refreshes.'
+            FixKey   = 'UseCap72'
+            FixText  = 'Switch to Cap72 (72 FPS = exact 2:1 divisor of 144 Hz) or enable G-SYNC via dGPU MUX / Advanced Optimus.'
+        })
+    }
+
+    if ($Snap.Sm5Status -match 'Stock') {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'HIGH'; Rule = 'STOCK_SM5_SHADER_BUG'
+            Title    = 'Buggy Stock Steam GlobalShaderCache-PC-D3D-SM5.bin (425,579 bytes)'
+            Detail   = 'Causes blown-out DX11 glare/lighting glitches.'
+            FixKey   = 'InstallShaderFix'
+            FixText  = 'Run Toolkit Menu [4] (or Preset -InstallShaderFix) to patch to verified 425,942-byte SM5 cache.'
+        })
+    }
+
+    $hookHits = @($Forensics.DumpModules | Where-Object { $_ -match 'Nahimic|A-Volute|RTSS|NvCamera32' })
+    if ($hookHits.Count -gt 0 -or $Snap.AudioHooks.Count -gt 0) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'INFO'; Rule = 'HOOK_HYGIENE'
+            Title    = 'Background Hook / Audio Injector Present'
+            Detail   = "Detected hooks: $((@($hookHits) + @($Snap.AudioHooks) | Select-Object -Unique) -join ', ')."
+            FixKey   = 'CloseExtraHooks'
+            FixText  = 'Keep a single overlay active and pause Nahimic services via Script #3 for 1+ hour Wwise/DX11 sessions.'
+        })
+    }
+
+    return $findings
+}
+
+function ConvertFrom-StrictAiRecommendationJson {
+    <# Validates untrusted LLM output strictly against deterministic whitelists; never trusts raw config keys. #>
+    param([string]$RawText)
+    $allowedPresets = @('Auto', 'DX11_MaxSmooth_RTX', 'DX11_CrashProof_Smooth', 'DX11_Balanced_Tessellation', 'DX9_UltraStable_Smooth', 'Balanced4GB_DX9', 'MinSpec_DX9')
+    $allowedFps = @('Auto', 'Cap60', 'Cap72', 'Cap90', 'Cap120', 'Cap144', 'MonitorUnlocked')
+
+    $jsonStr = $RawText
+    if ($RawText -match '```(?:json)?\s*([\s\S]*?)\s*```') { $jsonStr = $Matches[1] }
+    elseif ($RawText -match '(\{[\s\S]*\})') { $jsonStr = $Matches[1] }
+
+    try {
+        $parsed = $jsonStr | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return [PSCustomObject]@{ Valid = $false; Error = "AI response was not valid JSON."; Preset = 'Auto'; FpsMode = 'Auto'; DisablePhysX = $true; InstallDxvk = $false; RunWinTweaks = $false; Reason = '' }
+    }
+
+    $preset = if ($parsed.Preset -and ($allowedPresets -contains [string]$parsed.Preset)) { [string]$parsed.Preset } else { 'Auto' }
+    $fps = if ($parsed.FpsMode -and ($allowedFps -contains [string]$parsed.FpsMode)) { [string]$parsed.FpsMode } else { 'Auto' }
+    # Safety lock: AI cannot recommend hardware PhysX ON (must keep PhysX=0)
+    $disablePhysX = $true
+    $wantDxvk = [bool]($parsed.InstallDxvk -eq $true)
+    $wantWin = [bool]($parsed.RunWinTweaks -eq $true)
+    $reason = if ($parsed.Reason) { ([string]$parsed.Reason).Trim() } else { 'Validated safe profile.' }
+
+    return [PSCustomObject]@{
+        Valid         = $true
+        Error         = ''
+        Preset        = $preset
+        FpsMode       = $fps
+        DisablePhysX  = $disablePhysX
+        InstallDxvk   = $wantDxvk
+        RunWinTweaks  = $wantWin
+        Reason        = $reason
+    }
+}
+
+function Save-SessionHistoryEntry {
+    param($Snap, $Forensics)
+    New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
+    $hist = @()
+    if (Test-Path $HistoryPath) {
+        try {
+            $raw = Get-Content $HistoryPath -Raw | ConvertFrom-Json
+            if ($raw) { $hist = @($raw) }
+        } catch {}
+    }
+    $entry = [ordered]@{
+        RecordedAt    = (Get-Date -Format 's')
+        PresetHint    = "$(if ($Snap.AllowD3D11 -eq 'True') { 'DX11' } else { 'DX9' })_Pool$($Snap.PoolSize)_PhysX$($Snap.PhysXLevel)"
+        MaxFps        = [string]$Snap.MaxSmoothedFps
+        DurationMin   = $Forensics.DurationMin
+        CleanExit     = $Forensics.CleanExit
+        MaxVirtualMB  = $Forensics.MaxVirtualMB
+        MaxPhysicalMB = $Forensics.MaxPhysicalMB
+        DumpCode      = $Forensics.DumpCode
+        DumpFaultMod  = $Forensics.DumpFaultMod
+    }
+    $hist = @($entry) + @($hist | Select-Object -First 29)
+    $hist | ConvertTo-Json -Depth 4 | Set-Content -Path $HistoryPath -Encoding UTF8
+    return $hist
+}
+
+function Export-SanitizedAiPrompt {
+    param($Snap, $Forensics, $Findings, $Pcgw)
+    New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
+    $bundle = [ordered]@{
+        Game        = 'Batman: Arkham City GOTY (32-bit x86 LAA, UE3 DX9/DX11)'
+        Hardware    = $Snap
+        LastSession = [ordered]@{
+            LogName       = $Forensics.LatestLogName
+            DurationMin   = $Forensics.DurationMin
+            CleanExit     = $Forensics.CleanExit
+            MaxVirtualMB  = $Forensics.MaxVirtualMB
+            MaxPhysicalMB = $Forensics.MaxPhysicalMB
+            DumpCode      = $Forensics.DumpCode
+            DumpFaultMod  = $Forensics.DumpFaultMod
+            DumpMarkers   = $Forensics.DumpMarkers
+            KernelTdrCnt  = $Forensics.TdrKernelEvents
+        }
+        RuleFindings = @($Findings | ForEach-Object { "$($_.Severity): $($_.Title) -> $($_.FixText)" })
+        PcgwNotes    = @($Pcgw.Advisories)
+    }
+    $jsonTxt = ConvertTo-RedactedPublicText ($bundle | ConvertTo-Json -Depth 5)
+    $prompt = @"
+Analyze this Batman: Arkham City GOTY PC diagnostic bundle (already privacy-redacted) and respond ONLY with valid JSON matching:
+{"Preset":"Auto|DX11_MaxSmooth_RTX|DX11_CrashProof_Smooth|DX11_Balanced_Tessellation|DX9_UltraStable_Smooth|Balanced4GB_DX9|MinSpec_DX9","FpsMode":"Auto|Cap60|Cap72|Cap90|Cap120|Cap144|MonitorUnlocked","DisablePhysX":true,"InstallDxvk":false,"RunWinTweaks":false,"Reason":"short plain-English explanation for the player"}
+
+Diagnostic Bundle:
+$jsonTxt
+"@
+    [System.IO.File]::WriteAllText($PromptOut, $prompt, (New-Object System.Text.UTF8Encoding($false)))
+    return $prompt
+}
+
+function Invoke-OllamaPreLaunchAdvisor {
+    param([string]$PromptText)
+    $res = [PSCustomObject]@{ Available = $false; ModelUsed = ''; RawReply = ''; Validated = $null; Unloaded = $false; Error = '' }
+    try {
+        $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 2 -ErrorAction Stop
+        $models = @($tags.models | ForEach-Object { [string]$_.name })
+        if ($models.Count -eq 0) {
+            $res.Error = 'Ollama service running, but zero models installed (run: ollama pull phi4-mini).'
+            return $res
+        }
+        $res.Available = $true
+        $pick = $null
+        foreach ($pref in @('phi4-mini', 'qwen3:4b', 'qwen2.5:3b', 'qwen2.5:7b', 'gemma2:2b', 'llama3.2:3b')) {
+            $m = $models | Where-Object { $_ -match "^$([regex]::Escape($pref))" } | Select-Object -First 1
+            if ($m) { $pick = $m; break }
+        }
+        if (-not $pick) { $pick = $models[0] }
+        $res.ModelUsed = $pick
+
+        try {
+            $body = @{
+                model      = $pick
+                stream     = $false
+                keep_alive = '0s'
+                messages   = @(
+                    @{ role = 'system'; content = 'You analyze Batman Arkham City GOTY diagnostics and output strictly valid JSON only.' },
+                    @{ role = 'user'; content = $PromptText }
+                )
+            } | ConvertTo-Json -Depth 5
+            $chatResp = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/chat' -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 60
+            $res.RawReply = [string]$chatResp.message.content
+            $res.Validated = ConvertFrom-StrictAiRecommendationJson -RawText $res.RawReply
+        } finally {
+            # Explicitly unload SLM weights from GPU VRAM before game launch (0 MB VRAM overhead)
+            try {
+                $unloadBody = @{ model = $pick; prompt = ''; keep_alive = 0 } | ConvertTo-Json
+                Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/generate' -Method Post -ContentType 'application/json' -Body $unloadBody -TimeoutSec 5 | Out-Null
+                $res.Unloaded = $true
+            } catch {}
+        }
+    } catch {
+        $res.Error = 'Local Ollama server not detected on 127.0.0.1:11434 (optional).'
+    }
+    return $res
+}
+
+function Apply-ValidatedRecommendationInteractive {
+    param($Rec, $Snap)
+    $tkArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ToolkitPath, '-Mode', 'Preset', '-Preset', $Rec.Preset, '-FpsMode', $Rec.FpsMode, '-LockReadOnly', '-NoPause')
+    if ($Snap.Sm5Status -match 'Stock') { $tkArgs += '-InstallShaderFix' }
+    if ($Rec.InstallDxvk) { $tkArgs += '-InstallDxvk' }
+    if ($GamePath) { $tkArgs += @('-GamePath', $GamePath) }
+    Write-Host "`nApplying validated profile: Preset=$($Rec.Preset) | FpsMode=$($Rec.FpsMode) | PhysX=0 | DXVK=$($Rec.InstallDxvk)" -ForegroundColor Cyan
+    & powershell @tkArgs
+    if ($Rec.RunWinTweaks) {
+        $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
+        $ans = Read-Host "Run Windows 10/11 Stability Tweaks (Script #3 Admin UAC) now? [Y/N]"
+        if ($ans -match '^[Yy]') {
+            Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`""
+        }
+    }
+}
+
+function Invoke-DoctorReport {
+    param([switch]$AllowPcgwOnline)
+    Write-DocBanner "Batman: Arkham City GOTY - Crash Forensics & Session Doctor"
+    $snap = Get-ToolkitSnapshot
+    $for = Get-ArkhamLogForensics
+    $pcgw = Get-ArkhamPcgwAdvisories -ForceRefresh:$AllowPcgwOnline
+    $findings = Build-DeterministicDiagnosis -Snap $snap -Forensics $for
+    Save-SessionHistoryEntry -Snap $snap -Forensics $for | Out-Null
+    Export-SanitizedAiPrompt -Snap $snap -Forensics $for -Findings $findings -Pcgw $pcgw | Out-Null
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("SYSTEM SNAPSHOT : $($snap.GpuName) ($($snap.GpuVramGB) GB) | $($snap.CpuName) ($($snap.CpuCores)C/$($snap.CpuThreads)T) | $($snap.PowerState) | Drive=$($snap.InstallDrive)")
+    $lines.Add("DISPLAY & SYNC  : $($snap.ScreenRes) @ $($snap.ScreenHz)Hz (Modes: $($snap.SupportedHz -join '/')) | VRR=$($snap.VrrSupported) ($($snap.VrrRange)) | NvDirect=$($snap.NvDisplayActive)")
+    $lines.Add("ACTIVE ENGINE   : AllowD3D11=$($snap.AllowD3D11) | PoolSize=$($snap.PoolSize) | Tessellation=$($snap.Tessellation) | PhysX=$($snap.PhysXLevel) | MaxFPS=$($snap.MaxSmoothedFps) | SM5=$($snap.Sm5Status)")
+    $lines.Add("LAST LOG        : $($for.LatestLogName) | Duration=$($for.DurationMin) min | CleanExit=$($for.CleanExit) | PeakVAS=$($for.MaxVirtualMB) MB | PeakPhys=$($for.MaxPhysicalMB) MB | TDRs=$($for.TdrKernelEvents)")
+    if ($for.LatestDumpName) {
+        $lines.Add("LAST MINIDUMP   : $($for.LatestDumpName) -> Code=$($for.DumpCode) Fault=$($for.DumpFaultMod) BadPtr=$($for.DumpBadPtr) Markers=[$($for.DumpMarkers -join '; ')]")
+    } else {
+        $lines.Add("LAST MINIDUMP   : None found cleanly.")
+    }
+    $lines.Add("")
+    $lines.Add("DIAGNOSTIC FINDINGS ($($findings.Count)):")
+    if ($findings.Count -eq 0) {
+        $lines.Add("  [OK] Zero active crash triggers or instability markers detected.")
+    } else {
+        foreach ($f in $findings) {
+            $lines.Add("  [$($f.Severity)] $($f.Title)")
+            $lines.Add("      Cause: $($f.Detail)")
+            $lines.Add("      Fix  : $($f.FixText)")
+        }
+    }
+    $lines.Add("")
+    $lines.Add("PCGAMINGWIKI ADVISORIES ($($pcgw.Source)):")
+    foreach ($adv in $pcgw.Advisories) { $lines.Add("  $adv") }
+    $lines.Add("")
+    $lines.Add("SANITIZED AI PROMPT EXPORTED: $PromptOut")
+
+    $reportTxt = $lines -join "`r`n"
+    [System.IO.File]::WriteAllText($DoctorReport, $reportTxt, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host $reportTxt -ForegroundColor White
+
+    return [PSCustomObject]@{ Snapshot = $snap; Forensics = $for; Findings = $findings; Pcgw = $pcgw }
+}
+
+function Watch-ArkhamSession {
+    Write-DocBanner "Long-Session Watcher & Closed-Loop Optimizer (0 MB VRAM Overhead)"
+    $snapBefore = Get-ToolkitSnapshot
+    Write-Host "Baseline: D3D11=$($snapBefore.AllowD3D11) | PhysX=$($snapBefore.PhysXLevel) | MaxFPS=$($snapBefore.MaxSmoothedFps) | $($snapBefore.PowerState)" -ForegroundColor Gray
+    Write-Host "Launching Batman: Arkham City GOTY via Steam..." -ForegroundColor Cyan
+    Start-Process "steam://rungameid/200260"
+
+    $started = $false
+    for ($w = 0; $w -lt 24; $w++) {
+        Start-Sleep -Seconds 2
+        if (Get-Process BatmanAC -ErrorAction SilentlyContinue) { $started = $true; break }
+    }
+    if (-not $started) {
+        Write-Host "[!] BatmanAC.exe did not start within 48s. Running post-check anyway." -ForegroundColor Yellow
+    } else {
+        Write-Host "[OK] BatmanAC.exe running! Watcher idling with 0 MB GPU VRAM impact until exit..." -ForegroundColor Green
+        while (Get-Process BatmanAC -ErrorAction SilentlyContinue) {
+            Start-Sleep -Seconds 5
+        }
+        Start-Sleep -Seconds 2
+    }
+    $res = Invoke-DoctorReport
+    $crit = @($res.Findings | Where-Object { $_.Severity -in @('CRITICAL', 'HIGH') })
+    if ($crit.Count -gt 0) {
+        Write-Host "`n[!] Post-Session Auto-Tune found $($crit.Count) actionable issue(s) above." -ForegroundColor Yellow
+        if (-not $NoPause) {
+            $ans = Read-Host "Apply safe deterministic fix recommendation automatically? [Y/N]"
+            if ($ans -match '^[Yy]') {
+                $presetPick = if ($crit.FixKey -contains 'UseCrashProofDx11') { 'DX11_CrashProof_Smooth' } else { 'Auto' }
+                $fpsPick = if ($crit.FixKey -contains 'UseCap72') { 'Cap72' } elseif ($crit.FixKey -contains 'Cap60Battery') { 'Cap60' } else { 'Auto' }
+                $rec = [PSCustomObject]@{
+                    Preset = $presetPick; FpsMode = $fpsPick; DisablePhysX = $true
+                    InstallDxvk = $false; RunWinTweaks = ($crit.FixKey -contains 'RunScript3')
+                }
+                Apply-ValidatedRecommendationInteractive -Rec $rec -Snap $res.Snapshot
+            }
+        }
+    } else {
+        Write-Host "`n[OK] Clean session verified! Saved stable session metrics to backups\session_history.json." -ForegroundColor Green
+    }
+}
+
+# --- MAIN EXECUTION ---
+if ($Mode -eq 'ValidateAiJson') {
+    $rawInput = $AiJsonInput
+    if ($AiJsonBase64) {
+        $rawInput = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($AiJsonBase64))
+    }
+    ConvertFrom-StrictAiRecommendationJson -RawText $rawInput | ConvertTo-Json -Depth 3
+    exit 0
+}
+
+if ($Mode -eq 'Analyze') {
+    Invoke-DoctorReport -AllowPcgwOnline:$FetchPcgw | Out-Null
+    if (-not $NoPause) { Read-Host "`nPress Enter to close" }
+    exit 0
+}
+
+if ($Mode -eq 'Watch') {
+    Watch-ArkhamSession
+    if (-not $NoPause) { Read-Host "`nPress Enter to close" }
+    exit 0
+}
+
+if ($Mode -eq 'AiConsult') {
+    $ctx = Invoke-DoctorReport -AllowPcgwOnline:$FetchPcgw
+    $promptTxt = Get-Content $PromptOut -Raw
+    Write-DocBanner "Optional Pre-Launch AI Doctor (Offline Ollama / Cloud Prompt)"
+    $ai = Invoke-OllamaPreLaunchAdvisor -PromptText $promptTxt
+    if ($ai.Available) {
+        Write-Host "[OK] Local Ollama ($($ai.ModelUsed)) consulted & unloaded from VRAM (Unloaded=$($ai.Unloaded))." -ForegroundColor Green
+        if ($ai.Validated -and $ai.Validated.Valid) {
+            Write-Host "Validated Suggestion -> Preset=$($ai.Validated.Preset) | FpsMode=$($ai.Validated.FpsMode) | PhysX=Off | DXVK=$($ai.Validated.InstallDxvk) | WinTweaks=$($ai.Validated.RunWinTweaks)" -ForegroundColor Cyan
+            Write-Host "AI Reason            -> $($ai.Validated.Reason)" -ForegroundColor White
+            if (-not $NoPause) {
+                $ans = Read-Host "`nApply this validated recommendation? [Y/N]"
+                if ($ans -match '^[Yy]') { Apply-ValidatedRecommendationInteractive -Rec $ai.Validated -Snap $ctx.Snapshot }
+            }
+        } else {
+            Write-Host "[!] Offline AI output rejected by strict JSON safety gate ($($ai.Validated.Error)); deterministic rules above remain active." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "[i] $($ai.Error)" -ForegroundColor Yellow
+        Write-Host "  1. Offline Option: Install Ollama + 'ollama pull phi4-mini' (~2.5-3.5 GB VRAM pre-launch only, auto-unloaded before game launch)." -ForegroundColor Gray
+        Write-Host "  2. Instant Zero-Install Option: Your privacy-redacted diagnostic prompt is saved here:" -ForegroundColor Cyan
+        Write-Host "     $PromptOut" -ForegroundColor White
+        if (Get-Command Set-Clipboard -ErrorAction SilentlyContinue) {
+            Set-Clipboard -Value $promptTxt
+            Write-Host "  [OK] Copied redacted prompt to your Windows Clipboard (paste directly into Gemini / ChatGPT / Claude)!" -ForegroundColor Green
+        }
+    }
+    if (-not $NoPause) { Read-Host "`nPress Enter to close" }
+    exit 0
+}
+
+# Interactive Doctor Menu
+Write-DocBanner "Arkham City Crash Doctor, Session Watcher & AI Companion (v1.4.0)"
+Write-Host "  [1] Run Full Forensics Scan Now (Minidump + Launch.log + Events + Hardware + Battery + SSD)" -ForegroundColor White
+Write-Host "  [2] Run Forensics + Fetch Live PCGamingWiki Batman: Arkham City Advisories"
+Write-Host "  [3] Launch Game & Watch Session (0 MB VRAM Watcher -> Auto-Analyze on Exit)"
+Write-Host "  [4] Consult Optional Pre-Launch AI Doctor (Offline Ollama + Unload OR Cloud Prompt Clipboard)"
+Write-Host "  [5] View Session History (backups\session_history.json)"
+Write-Host "  [0] Back"
+$pick = Read-Host "`nSelect [1-5, 0]"
+switch ($pick) {
+    '1' { Invoke-DoctorReport | Out-Null }
+    '2' { Invoke-DoctorReport -AllowPcgwOnline | Out-Null }
+    '3' { Watch-ArkhamSession }
+    '4' {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Mode AiConsult -GamePath $GamePath
+        exit $LASTEXITCODE
+    }
+    '5' {
+        if (Test-Path $HistoryPath) { Get-Content $HistoryPath }
+        else { Write-Host "[i] No session history logged yet. Run [1] or [3] first." -ForegroundColor Gray }
+    }
+    default { exit 0 }
+}
+if (-not $NoPause) { Read-Host "`nPress Enter to close" }

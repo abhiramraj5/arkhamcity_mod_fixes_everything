@@ -204,6 +204,25 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
     * Steam LaunchOptions (localconfig.vdf AppID 200260): Original Steam icon
       launches BatmanAC.exe directly with Hybrid CPU P-Core affinity (zero 2nd
       .exe or duplicate shortcut, 100% Steam Overlay & Achievements safe)
+- AI & Crash Doctor, HDD/Battery Checks & Session Watcher [A] (v1.4.0):
+    * Automated Crash Forensics (ArkhamCityDoctor.ps1): Parses binary UE3 MDMP
+      minidumps (ExceptionStream, ModuleListStream, MemoryListStream), Launch.log
+      DevMemory peaks, UE3AutoReportDump*.txt, and Windows Event Viewer crashes
+      (Event ID 1000 / LiveKernelEvent 141/1b8) to distinguish active faults
+      from already-resolved historical dumps.
+    * Hardware Storage & Laptop Battery Intelligence: Detects SSD vs spinning HDD
+      (warns on open-world HDD traversal hitching) and laptop AC vs battery
+      (protects clocks & thermals with 60 FPS cap when on battery).
+    * Optional PCGamingWiki Live Advisories: Read-only parse API lookup cached
+      cleanly in backups\pcgw_arkham_cache.json (zero auth/runtime clutter).
+    * Long-Session Watcher (0 MB VRAM Overhead) & session_history.json: Launches
+      and monitors BatmanAC.exe at zero GPU VRAM cost, logging duration, peak
+      VAS, and clean-exit status across sessions.
+    * Optional Pre-Launch AI Doctor: Auto-detects local Ollama SLMs (e.g.
+      phi4-mini / qwen2.5:3b / qwen3:4b) on 127.0.0.1:11434 OR exports a
+      privacy-redacted prompt (AI_DIAGNOSTIC_PROMPT.txt + Clipboard) for cloud AI.
+      AI NEVER writes raw INIs directly: outputs are strictly JSON-whitelisted
+      (PhysX forced Off) and Ollama GPU weights unload (keep_alive: 0) before play.
 - Backups & SaveData Softlock Protection [9]:
     * Permanent backups of all 5 INIs, localconfig.vdf, shaders, BmGame.upk
       (pre_toolkit.bak), PLUS both Documents\SaveData and actual active Steam

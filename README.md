@@ -14,12 +14,12 @@ Built to cover **every PC hardware tier** — from official **Minimum Spec PCs (
 ## Folder Contents
 
 - [`arkham_city_fixes/`](./arkham_city_fixes/)
-  - `1-Click Apply Arkham City Fixes.bat` — Main interactive 1-click installer (`v1.3.0`): hardware + `EnumDisplaySettingsW` + EDID VRR profiler, automatic **NVIDIA `NvAPI_DRS` per-app frame limiter/sync (`60 / 72 2:1 / 90 / 120 / Hz-3`)**, **direct original Steam Desktop shortcut patching (no 2nd `.exe`)**, multi-mod safety (`ReShade`/`Special K`/`ASI`/Overhauls/`BmGame.upk`), DX11 shader fix, Fast-Boot, Catwoman Quickfire Disarm, SaveData snapshots, & optional mod-safe DXVK manager
+  - `1-Click Apply Arkham City Fixes.bat` — Main interactive 1-click installer (`v1.4.0`): hardware + `EnumDisplaySettingsW` + EDID VRR + SSD/HDD + Battery profiler, automatic **NVIDIA `NvAPI_DRS` per-app frame limiter/sync (`60 / 72 2:1 / 90 / 120 / Hz-3`)**, **Menu `[A]` Crash Doctor & Session Watcher**, **direct original Steam Desktop shortcut patching (no 2nd `.exe`)**, multi-mod safety (`ReShade`/`Special K`/`ASI`/Overhauls/`BmGame.upk`), DX11 shader fix, Fast-Boot, Catwoman Quickfire Disarm, SaveData snapshots, & optional mod-safe DXVK manager
   - `2-Restore Original Settings.bat` — Complete 1-click rollback of all INIs, NVIDIA DRS profile (`nvdrs_batmanac_backup.json`), Steam Launch Options, shaders, startup movies, DXVK DLLs (restores `*.pre_dxvk.bak`), Defender/TDR/GameDVR, and Windows mitigations
   - `3-Apply Windows Stability Tweaks (Admin).bat` — Windows 10 & 11 long-session stability: atomic CFG & Mandatory ASLR bypass + optional MPO (`OverlayTestMode = 5`), `TdrDelay = 10s`, `GameDVR` Off, Defender folder exclusion, and active Nahimic audio-hook pause
   - `README_PUBLIC_GUIDE.md` — Detailed hardware tier matrix & troubleshooting guide
   - `what really cause of this and what are fixed.txt` — Deep technical breakdown of every engine, DX11, and in-game gameplay bug fixed
-  - `scripts/ArkhamCityFixToolkit.ps1` & `scripts/Apply-WindowsTweaks.ps1` — Clean, human-readable PowerShell automation
+  - `scripts/ArkhamCityFixToolkit.ps1`, `scripts/ArkhamCityDoctor.ps1` & `scripts/Apply-WindowsTweaks.ps1` — Clean, human-readable PowerShell automation & crash forensics
 
 ---
 
@@ -38,6 +38,7 @@ Built to cover **every PC hardware tier** — from official **Minimum Spec PCs (
    - Confirm **`[Y]`** when prompted to patch the buggy stock Steam SM5 DX11 lighting shader cache (`425,579` bytes -> `425,942` bytes via live `ks202005/CityLauncherX`).
 4. Run **`3-Apply Windows Stability Tweaks (Admin).bat`** for **Windows 10 & Windows 11** long-session stability (single atomic `Set-ProcessMitigation` disable of CFG & Mandatory ASLR strictly for `BatmanAC.exe` & `BmLauncher.exe`, optional MPO fix, `TdrDelay=10s`, `GameDVR` Off, Defender folder exclusion, and active Nahimic audio-hook pause).
 5. **AMD Radeon RX / Intel Arc / Persistent D3D11 Stutter:** Open `1-Click Apply Arkham City Fixes.bat` -> **`[5]`** to install **32-bit (`x32`) DXVK** with 32-bit LAA-safe `dxvk.conf` (automatically backs up ReShade/Special K DLLs cleanly).
+6. **Crash Forensics, Session Watcher & Pre-Launch AI Doctor (`[A]`):** Choose **`[A]`** inside `1-Click Apply Arkham City Fixes.bat` to inspect real `unreal-*.dmp` minidumps, `Launch.log` memory peaks, HDD vs SSD drive speed, battery power state, cached PCGamingWiki advisories, long-session `session_history.json` health, and optional pre-launch Ollama (`keep_alive: 0` VRAM unload) / sanitized Cloud AI diagnostics.
 
 To undo everything completely at any time, run **`2-Restore Original Settings.bat`**.
 

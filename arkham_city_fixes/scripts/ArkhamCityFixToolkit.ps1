@@ -12,7 +12,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Auto', 'Restore', 'Preset', 'Launchers', 'Audit', 'ApplyShaderFix')]
+    [ValidateSet('Menu', 'Auto', 'Restore', 'Preset', 'Launchers', 'Audit', 'ApplyShaderFix', 'Analyze', 'Watch', 'Doctor', 'SnapshotJson')]
     [string]$Mode = 'Menu',
     [ValidateSet('Auto', 'DX11_CrashProof_Smooth', 'DX11_Balanced_Tessellation', 'DX11_MaxSmooth_RTX', 'DX9_UltraStable_Smooth', 'Balanced4GB_DX9', 'MinSpec_DX9')]
     [string]$Preset = 'Auto',
@@ -629,6 +629,7 @@ function Get-HardwareProfile {
         foreach ($sv in $runningSvc) { $audioHooks.Add("$($sv.Name) (Service)") }
     } catch {}
 
+    $powerState = Get-BatteryPowerState
     return [PSCustomObject]@{
         OsCaption           = $osCaption
         CpuName             = [string]$cpu.Name
@@ -646,6 +647,7 @@ function Get-HardwareProfile {
         HasNvidia           = $hasNvidia
         VrrInfo             = $vrrInfo
         NvDrs               = $nvDrs
+        PowerState          = $powerState
         ScreenWidth         = $screen.Width
         ScreenHeight        = $screen.Height
         ScreenHz            = $screen.Hz
@@ -665,6 +667,42 @@ function Get-HardwareProfile {
         VcX86Ready          = $vcX86Ready
         DotNet35Ready       = $dotNet35
     }
+}
+
+function Get-BatteryPowerState {
+    <# Detect laptop AC vs battery mode so presets protect thermals and clock stability. #>
+    $res = [PSCustomObject]@{ HasBattery = $false; OnBattery = $false; ChargePct = 100; Label = 'AC / Desktop' }
+    try {
+        $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($bat) {
+            $res.HasBattery = $true
+            $onBat = ([int]$bat.BatteryStatus -eq 1)
+            $res.OnBattery = $onBat
+            if ($null -ne $bat.EstimatedChargeRemaining) { $res.ChargePct = [int]$bat.EstimatedChargeRemaining }
+            $res.Label = if ($onBat) { "On Battery ($($res.ChargePct)%)" } else { "Plugged In AC ($($res.ChargePct)%)" }
+        }
+    } catch {}
+    return $res
+}
+
+function Get-DriveMediaType {
+    <# Detect SSD vs spinning HDD for the game install drive (UE3 asset streaming sensitivity). #>
+    param([string]$TargetPath)
+    $res = [PSCustomObject]@{ DriveLetter = ''; MediaType = 'Unknown' }
+    try {
+        if (-not $TargetPath) { return $res }
+        $root = [System.IO.Path]::GetPathRoot($TargetPath)
+        if ($root -match '^([A-Za-z]):') {
+            $dl = $Matches[1].ToUpper()
+            $res.DriveLetter = "${dl}:"
+            $part = Get-Partition -DriveLetter $dl -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($part) {
+                $disk = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { [int]$_.DeviceId -eq [int]$part.DiskNumber } | Select-Object -First 1
+                if ($disk -and $disk.MediaType) { $res.MediaType = [string]$disk.MediaType }
+            }
+        }
+    } catch {}
+    return $res
 }
 
 function Find-ArkhamCityInstallPath {
@@ -1355,6 +1393,7 @@ function Get-RecommendedPresetName {
 
 function Get-RecommendedFpsMode {
     param($Hw)
+    if ($Hw.PowerState -and $Hw.PowerState.OnBattery) { return 'Cap60' }
     $vram = if ($Hw.PrimaryGpu) { $Hw.PrimaryGpu.VramGB } else { 4.0 }
     $hz = [Math]::Max(60, [int]$Hw.ScreenHz)
     $vrrPanel = ($Hw.VrrInfo -and $Hw.VrrInfo.VrrSupported)
@@ -2211,6 +2250,13 @@ function Write-DiagnosticReport {
     if ($Audit.HasReShadeOrSk) {
         $warnings += "[i] Third-party graphics wrapper detected ($($Audit.WrapperMods -join ', ')): DXVK installer/uninstaller will back up and never delete ReShade/Special K DLLs (note: Texmod requires DX9)."
     }
+    $driveInfo = Get-DriveMediaType -TargetPath $InstallDir
+    if ($driveInfo.MediaType -eq 'HDD') {
+        $warnings += "[!] Game installed on HDD ($($driveInfo.DriveLetter)): Batman Arkham City streams open-world chunks heavily; moving the folder to an SSD stops traversal stuttering."
+    }
+    if ($Hw.PowerState -and $Hw.PowerState.OnBattery) {
+        $warnings += "[!] Laptop is currently running ON BATTERY ($($Hw.PowerState.ChargePct)%): plug in AC charger before gaming, or use 60 FPS cap to avoid GPU clock throttling."
+    }
 
     $dxvkSummary = if ($Audit.DxvkDlls.Count -gt 0) { ($Audit.DxvkDlls -join ', ') } elseif ($Audit.WrapperMods.Count -gt 0) { ($Audit.WrapperMods -join ', ') } else { 'Not Installed (Pure Native D3D)' }
     $presetName = if ($PresetMeta) { $PresetMeta.Name } else { 'Audit Only (No Changes Written)' }
@@ -2233,6 +2279,7 @@ SYSTEM HARDWARE:
   OS            : $($Hw.OsCaption)
   CPU           : $($Hw.CpuName) ($($Hw.CpuCores)C / $($Hw.CpuThreads)T) | Hybrid P/E: $($Hw.IsHybridCpu) (P-Core Mask: $($Hw.PCoreMask))
   RAM / Pagefile: $($Hw.RamGB) GB RAM | Pagefile Allocated: $($Hw.PageFileMB) MB
+  Power / Drive : $(if ($Hw.PowerState) { $Hw.PowerState.Label } else { 'AC / Unknown' }) | Install Drive: $($driveInfo.DriveLetter) ($($driveInfo.MediaType))
   Display       : $($Hw.ScreenWidth)x$($Hw.ScreenHeight) @ $($Hw.ScreenHz)Hz (Modes: $modesTxt) | $vrrLine
   Hybrid MUX    : $($Hw.IsHybridLaptop)
   NVIDIA DRS    : $nvWireLine
@@ -2345,6 +2392,70 @@ $hw = Get-HardwareProfile
 $autoDir = Find-ArkhamCityInstallPath -PreferredPath $GamePath
 $docCfgDir = Get-DocumentsConfigDir
 
+if ($Mode -eq 'SnapshotJson') {
+    $installDir = if ($autoDir) { $autoDir } else { '' }
+    $audit = if ($installDir) { Get-ArkhamInstallAudit -InstallDir $installDir -DocCfgDir $docCfgDir } else { $null }
+    $steamOpt = Get-SteamLaunchOptionStatus
+    $driveInfo = if ($installDir) { Get-DriveMediaType -TargetPath $installDir } else { [PSCustomObject]@{ DriveLetter = ''; MediaType = 'Unknown' } }
+    $snap = [ordered]@{
+        StoreType        = if ($audit) { $audit.StoreType } else { 'NotFound' }
+        Version          = if ($audit) { $audit.FileVersion } else { '' }
+        IsLAA            = if ($audit) { $audit.IsLAA } else { $false }
+        InstallDrive     = $driveInfo.MediaType
+        OsCaption        = $hw.OsCaption
+        CpuName          = $hw.CpuName
+        CpuCores         = $hw.CpuCores
+        CpuThreads       = $hw.CpuThreads
+        IsHybridCpu      = $hw.IsHybridCpu
+        RamGB            = $hw.RamGB
+        PageFileMB       = $hw.PageFileMB
+        GpuName          = if ($hw.PrimaryGpu) { $hw.PrimaryGpu.Name } else { 'Unknown' }
+        GpuVramGB        = if ($hw.PrimaryGpu) { $hw.PrimaryGpu.VramGB } else { 0 }
+        IsHybridLaptop   = $hw.IsHybridLaptop
+        PowerState       = if ($hw.PowerState) { $hw.PowerState.Label } else { 'Unknown' }
+        OnBattery        = if ($hw.PowerState) { $hw.PowerState.OnBattery } else { $false }
+        ScreenRes        = "$($hw.ScreenWidth)x$($hw.ScreenHeight)"
+        ScreenHz         = $hw.ScreenHz
+        SupportedHz      = @($hw.ScreenSupportedHz)
+        VrrSupported     = ($hw.VrrInfo -and $hw.VrrInfo.VrrSupported)
+        VrrRange         = if ($hw.VrrInfo) { $hw.VrrInfo.VrrRange } else { 'None' }
+        NvDisplayActive  = ($hw.NvDrs -and $hw.NvDrs.NvidiaDisplayActive)
+        CfgExeOff        = ($hw.CfgExeState -eq 'OFF')
+        MpoDisabled      = $hw.MpoDisabled
+        TdrDelaySec      = $hw.TdrDelaySec
+        GameDvrEnabled   = $hw.GameDvrEnabled
+        HighDpiAware     = if ($audit) { $audit.HighDpiAware } else { $false }
+        SteamDirectBoot  = ($steamOpt.Found -and ($steamOpt.LaunchOptions -match 'BatmanAC\.exe'))
+        SteamOverlayOff  = $steamOpt.SteamOverlayDisabled
+        Sm5Status        = if ($audit) { $audit.Sm5Status } else { 'Unknown' }
+        DxvkInstalled    = if ($audit) { ($audit.DxvkDlls.Count -gt 0) } else { $false }
+        Wrappers         = if ($audit) { @($audit.WrapperMods) } else { @() }
+        HasOverhaulMod   = if ($audit) { $audit.HasOverhaulMod } else { $false }
+        UpkModded        = if ($audit) { ($audit.UpkStatus -match 'Modded') } else { $false }
+        AllowD3D11       = if ($audit) { $audit.AllowD3D11 } else { '' }
+        PoolSize         = if ($audit) { $audit.PoolSize } else { '' }
+        Tessellation     = if ($audit) { $audit.Tessellation } else { '' }
+        PhysXLevel       = if ($audit) { $audit.PhysXLevel } else { '' }
+        SmoothFPS        = if ($audit) { $audit.SmoothFrameRate } else { '' }
+        MaxSmoothedFps   = if ($audit) { $audit.MaxSmoothedFps } else { '' }
+        ActiveOverlays   = @($hw.ActiveOverlays)
+        AudioHooks       = @($hw.AudioInjectorHooks)
+    }
+    $snap | ConvertTo-Json -Depth 4
+    exit 0
+}
+
+if ($Mode -in @('Analyze', 'Watch', 'Doctor')) {
+    $docScript = Join-Path $ScriptRoot 'ArkhamCityDoctor.ps1'
+    if (-not (Test-Path $docScript)) { throw "ArkhamCityDoctor.ps1 not found at $docScript" }
+    $docMode = if ($Mode -eq 'Watch') { 'Watch' } elseif ($Mode -eq 'Analyze') { 'Analyze' } else { 'Menu' }
+    $docArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $docScript, '-Mode', $docMode)
+    if ($autoDir) { $docArgs += @('-GamePath', $autoDir) }
+    if ($NoPause) { $docArgs += '-NoPause' }
+    & powershell @docArgs
+    exit $LASTEXITCODE
+}
+
 if ($Mode -eq 'Audit') {
     $installDir = if ($autoDir) { $autoDir } else { throw "Game not found for Audit." }
     $audit = Get-ArkhamInstallAudit -InstallDir $installDir -DocCfgDir $docCfgDir
@@ -2375,10 +2486,23 @@ if ($Mode -eq 'Menu') {
     Write-Host "  [7] Input & Controller Fixes (Catwoman Quickfire Disarm + Camera Spin Fix)"
     Write-Host "  [8] Open Stock Settings Launcher (BmLauncher) / Calendar Man Guide / Runtimes"
     Write-Host "  [9] Backup / Restore SaveData Snapshot (Softlock & Autosave Protection)"
+    Write-Host "  [A] AI & Crash Doctor (Minidump Forensics, Session Watcher, PCGamingWiki & Ollama/Cloud)" -ForegroundColor Cyan
     Write-Host "  [C] Clean Personal Backups/Reports Before Sharing Publicly"
     Write-Host "  [0] Exit"
-    $topChoice = Read-Host "`nSelect [1-9, C, 0]"
+    $topChoice = Read-Host "`nSelect [1-9, A, C, 0]"
     switch ($topChoice.ToUpper()) {
+        'A' {
+            $docScript = Join-Path $ScriptRoot 'ArkhamCityDoctor.ps1'
+            if (Test-Path $docScript) {
+                $docArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $docScript, '-Mode', 'Menu')
+                if ($autoDir) { $docArgs += @('-GamePath', $autoDir) }
+                & powershell @docArgs
+            } else {
+                Write-Host "[!] ArkhamCityDoctor.ps1 not found." -ForegroundColor Yellow
+                if (-not $NoPause) { Read-Host "Press Enter to exit" }
+            }
+            exit 0
+        }
         '2' {
             $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
             $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`""
