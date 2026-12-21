@@ -292,38 +292,86 @@ function Get-ArkhamPcgwAdvisories {
     if (-not $ForceRefresh -and (Test-Path $PcgwCache)) {
         try {
             $cached = Get-Content $PcgwCache -Raw | ConvertFrom-Json
-            if ($cached.FetchedAt) {
+            if ($cached.FetchedAt -and $cached.ParsedLive -eq $true) {
                 $age = (Get-Date) - ([datetime]::Parse($cached.FetchedAt))
                 if ($age.TotalDays -lt 14) { return $cached }
             }
         } catch {}
     }
     try {
-        $u = 'https://www.pcgamingwiki.com/w/api.php?action=parse&page=Batman:_Arkham_City&prop=sections&format=json'
-        $resp = Invoke-RestMethod -Uri $u -Headers @{ 'User-Agent' = 'ArkhamCityFixPack/1.4' } -TimeoutSec 8
-        $secNames = @($resp.parse.sections | ForEach-Object { [string]$_.line })
-        $known = @(
-            'PCGamingWiki Live Check (Batman:_Arkham_City): Verified section topics available.',
-            '  - Massive stuttering: HDD traversal causes heavy open-world hitches -> move install folder to SSD.',
-            '  - Iceberg Lounge / Intro Crash: Hardware PhysX fails actor validation -> set PhysXLevel=0 (Off).',
-            '  - Controller Cursor Reappearing: Entering map/menus unhides Windows cursor with controller active.',
-            '  - DirectX 11 Lighting Bug & Catwoman Quickfire Disarm & Storyteller Dates: Covered natively by Toolkit [1]/[4]/[7]/[8].'
-        )
+        $u = 'https://www.pcgamingwiki.com/w/api.php?action=query&titles=Batman:%20Arkham%20City&prop=revisions&rvprop=content&rvslots=main&format=json'
+        $resp = Invoke-RestMethod -Uri $u -Headers @{ 'User-Agent' = 'ArkhamCityFixPack/1.4.1' } -TimeoutSec 10
+        $wikitext = ''
+        foreach ($prop in $resp.query.pages.PSObject.Properties) {
+            $wikitext = [string]$prop.Value.revisions[0].slots.main.'*'
+            if ($wikitext) { break }
+        }
+        if (-not $wikitext) { throw 'Empty wikitext returned from PCGamingWiki.' }
+
+        $parsedAdvisories = New-Object System.Collections.Generic.List[string]
+        $secCount = 0
+        foreach ($secTitle in @('Issues unresolved', 'Issues fixed')) {
+            $secPat = "(?ms)^==\s*" + [regex]::Escape($secTitle) + "\s*==\s*(.*?)(?=^==[^=]|\z)"
+            $sm = [regex]::Match($wikitext, $secPat)
+            if (-not $sm.Success) { continue }
+            $secBody = $sm.Groups[1].Value
+            $subMatches = [regex]::Matches($secBody, "(?ms)^===\s*(.+?)\s*===\s*(.*?)(?=^===[^=]|\z)")
+            foreach ($sub in $subMatches) {
+                $secCount++
+                $hName = ($sub.Groups[1].Value -replace '\[\[[^\]]*\|([^\]]+)\]\]', '$1' -replace '\[https?://\S+\s+([^\]]+)\]', '$1' -replace '[\[\]]', '').Trim()
+                $sBodyClean = ($sub.Groups[2].Value -replace '<ref[\s\S]*?</ref>', '' -replace '\[\[[^\]]*\|([^\]]+)\]\]', '$1' -replace '\[\[#?([^\]]+)\]\]', '$1' -replace '\[https?://\S+\s+([^\]]+)\]', '$1' -replace "''+", '')
+                $fixDescs = @()
+                foreach ($fm in [regex]::Matches($sBodyClean, '\{\{Fixbox\|[^}]*?description=([^|\r\n}]+)')) {
+                    $dClean = ($fm.Groups[1].Value -replace '<[^>]+>', '' -replace '\{\{[^}]+\}\}', '').Trim()
+                    if ($dClean) { $fixDescs += $dClean }
+                }
+                $noteTxt = ''
+                if ($sBodyClean -match '\{\{ii\}\}\s*([^\r\n]+)') {
+                    $noteTxt = ($Matches[1] -replace '<[^>]+>', '' -replace '\{\{[^}]+\}\}', '').Trim()
+                }
+                $summary = if ($fixDescs.Count -gt 0) { "Fix: $($fixDescs -join ' / ')" } elseif ($noteTxt) { $noteTxt.Substring(0, [Math]::Min(120, $noteTxt.Length)) } else { 'See PCGamingWiki section' }
+                $tag = if ($secTitle -match 'unresolved') { 'Unresolved' } else { 'Fixed' }
+                $parsedAdvisories.Add("  - [$tag] ${hName}: $summary")
+            }
+        }
+        if ($parsedAdvisories.Count -eq 0) { throw 'No PCGamingWiki issue subheadings matched.' }
+        $finalList = @("PCGamingWiki Live Parse (Batman: Arkham City - $secCount issue topics):") + @($parsedAdvisories)
         $obj = [ordered]@{
-            Source     = 'PCGamingWiki MediaWiki parse API (Batman:_Arkham_City)'
+            Source     = 'PCGamingWiki MediaWiki revisions API (Batman: Arkham City)'
             FetchedAt  = (Get-Date -Format 's')
-            SectionCnt = $secNames.Count
-            Advisories = $known
+            ParsedLive = $true
+            SectionCnt = $secCount
+            Advisories = $finalList
         }
         $obj | ConvertTo-Json -Depth 4 | Set-Content -Path $PcgwCache -Encoding UTF8
         return [PSCustomObject]$obj
     } catch {
-        return [PSCustomObject]@{ Source = 'Offline'; FetchedAt = ''; SectionCnt = 0; Advisories = @('[i] Offline or PCGamingWiki unreachable (using built-in Arkham City engine rules).') }
+        return [PSCustomObject]@{
+            Source = 'Offline Built-In Rules'
+            FetchedAt = ''
+            ParsedLive = $false
+            SectionCnt = 0
+            Advisories = @(
+                '[i] Offline or PCGamingWiki unreachable (using verified built-in Arkham City engine advisories):',
+                '  - [HDD Stutter] Move install folder to SSD to avoid UE3 streaming hitches.',
+                '  - [Iceberg Lounge / Museum PhysX] Set PhysXLevel=0 (fixes 0x00A839CB NxScene::createActor NULL crash).',
+                '  - [DX11 Lighting / Catwoman / Storyteller] Handled natively via Toolkit [1]/[4]/[7]/[8].'
+            )
+        }
     }
 }
 
+function Get-SessionHistoryRecords {
+    if (-not (Test-Path $HistoryPath)) { return @() }
+    try {
+        $raw = Get-Content $HistoryPath -Raw | ConvertFrom-Json
+        if ($raw) { return @($raw) }
+    } catch {}
+    return @()
+}
+
 function Build-DeterministicDiagnosis {
-    param($Snap, $Forensics)
+    param($Snap, $Forensics, $History = @())
     $findings = New-Object System.Collections.Generic.List[object]
 
     $hasPhysxDump = ($Forensics.DumpFaultMod -match '0xA839CB|0xE839CB') -or
@@ -428,14 +476,66 @@ function Build-DeterministicDiagnosis {
         })
     }
 
-    $hookHits = @($Forensics.DumpModules | Where-Object { $_ -match 'Nahimic|A-Volute|RTSS|NvCamera32' })
-    if ($hookHits.Count -gt 0 -or $Snap.AudioHooks.Count -gt 0) {
+    $audioHooksFound = @($Forensics.DumpModules | Where-Object { $_ -match 'Nahimic|A-Volute|SonicStudio' }) + @($Snap.AudioHooks) | Select-Object -Unique
+    $overlayHooksFound = @($Forensics.DumpModules | Where-Object { $_ -match 'RTSS|NvCamera32|nvspcap|SpecialK|ReShade' }) | Select-Object -Unique
+    if ($audioHooksFound.Count -gt 0) {
         $findings.Add([PSCustomObject]@{
-            Severity = 'INFO'; Rule = 'HOOK_HYGIENE'
-            Title    = 'Background Hook / Audio Injector Present'
-            Detail   = "Detected hooks: $((@($hookHits) + @($Snap.AudioHooks) | Select-Object -Unique) -join ', ')."
+            Severity = 'MEDIUM'; Rule = 'AUDIO_INJECTOR_HOOK'
+            Title    = 'OEM Audio Injector Hook Detected'
+            Detail   = "Detected audio hook(s): $($audioHooksFound -join ', ')."
+            FixKey   = 'RunScript3'
+            FixText  = 'Pause Nahimic / Sonic Studio services via Script #3 to prevent 30-60 min Wwise/DX11 hangs.'
+        })
+    }
+    if ($overlayHooksFound.Count -gt 0) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'INFO'; Rule = 'OVERLAY_WRAPPER_HOOK'
+            Title    = 'In-Process Overlay / Graphics Hook Loaded'
+            Detail   = "Loaded in last process/dump: $($overlayHooksFound -join ', ') (Steam Overlay disabled=$($Snap.SteamOverlayOff))."
             FixKey   = 'CloseExtraHooks'
-            FixText  = 'Keep a single overlay active and pause Nahimic services via Script #3 for 1+ hour Wwise/DX11 sessions.'
+            FixText  = 'Keep at most one overlay active (if DXVK is enabled, close RTSS/Afterburner & disable NVIDIA Ansel filters if unstable).'
+        })
+    }
+
+    if ($Snap.FolderExtras -and $Snap.FolderExtras.Count -gt 0) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'INFO'; Rule = 'WIN32_FOLDER_EXTRAS'
+            Title    = 'Non-Vanilla Mod/Wrapper Files Detected in Binaries\Win32'
+            Detail   = "Found extras: $($Snap.FolderExtras -join ', ')."
+            FixKey   = 'VerifyWin32Extras'
+            FixText  = 'Toolkit preserves ReShade/Special K/ASI loaders; ensure only intentional mods are present.'
+        })
+    }
+
+    $recentHist = @($History | Select-Object -First 5)
+    $hotSession = $recentHist | Where-Object { $_.PSObject.Properties['PeakGpuTempC'] -and [int]$_.PeakGpuTempC -ge 86 } | Select-Object -First 1
+    if ($hotSession) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'MEDIUM'; Rule = 'THERMAL_THROTTLE_TREND'
+            Title    = "Long-Session GPU Heat Peak Detected ($($hotSession.PeakGpuTempC) C)"
+            Detail   = "Recent Watch session hit $($hotSession.PeakGpuTempC) C GPU temperature."
+            FixKey   = 'UseCoolerFpsCap'
+            FixText  = 'Drop FPS cap one tier (e.g. Cap60 or Cap72) to cut power draw, protect laptop thermals, and stabilize frametimes.'
+        })
+    }
+    $highVasHist = $recentHist | Where-Object { $_.PSObject.Properties['LivePeakVasMB'] -and [double]$_.LivePeakVasMB -ge 2700 } | Select-Object -First 1
+    if ($highVasHist -and $Snap.AllowD3D11 -eq 'True' -and [string]$Snap.Tessellation -ne '0.000000') {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'MEDIUM'; Rule = 'VAS_TREND_CEILING'
+            Title    = "Live Session Peak Approached 32-Bit LAA Limit ($($highVasHist.LivePeakVasMB) MB VAS)"
+            Detail   = '32-bit BatmanAC.exe becomes fragile above ~3200 MB VAS under DX11 Tessellation.'
+            FixKey   = 'UseCrashProofDx11'
+            FixText  = 'Switch to DX11_CrashProof_Smooth (Tessellation Off) or lower PoolSize from 2048 -> 1536 for multi-hour safety.'
+        })
+    }
+    $badAff = $recentHist | Where-Object { $Snap.IsHybridCpu -and $Snap.PCoreMaskHex -and $_.PSObject.Properties['LiveAffinityHex'] -and $_.LiveAffinityHex -and ($_.LiveAffinityHex -ne $Snap.PCoreMaskHex) } | Select-Object -First 1
+    if ($badAff) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'MEDIUM'; Rule = 'HYBRID_AFFINITY_MISMATCH'
+            Title    = "P-Core Affinity Not Active in Watched Session (Saw 0x$($badAff.LiveAffinityHex), Expected 0x$($Snap.PCoreMaskHex))"
+            Detail   = 'BatmanAC.exe ran with E-cores included, risking thread scheduling micro-stutters.'
+            FixKey   = 'PatchSteamLaunch'
+            FixText  = 'Launch directly via your patched original Steam Desktop icon (or re-run Toolkit [1] to patch localconfig.vdf).'
         })
     }
 
@@ -479,25 +579,25 @@ function ConvertFrom-StrictAiRecommendationJson {
 }
 
 function Save-SessionHistoryEntry {
-    param($Snap, $Forensics)
+    param($Snap, $Forensics, $LiveTelemetry = $null)
     New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
-    $hist = @()
-    if (Test-Path $HistoryPath) {
-        try {
-            $raw = Get-Content $HistoryPath -Raw | ConvertFrom-Json
-            if ($raw) { $hist = @($raw) }
-        } catch {}
-    }
+    $hist = @(Get-SessionHistoryRecords)
     $entry = [ordered]@{
-        RecordedAt    = (Get-Date -Format 's')
-        PresetHint    = "$(if ($Snap.AllowD3D11 -eq 'True') { 'DX11' } else { 'DX9' })_Pool$($Snap.PoolSize)_PhysX$($Snap.PhysXLevel)"
-        MaxFps        = [string]$Snap.MaxSmoothedFps
-        DurationMin   = $Forensics.DurationMin
-        CleanExit     = $Forensics.CleanExit
-        MaxVirtualMB  = $Forensics.MaxVirtualMB
-        MaxPhysicalMB = $Forensics.MaxPhysicalMB
-        DumpCode      = $Forensics.DumpCode
-        DumpFaultMod  = $Forensics.DumpFaultMod
+        RecordedAt      = (Get-Date -Format 's')
+        PresetHint      = "$(if ($Snap.AllowD3D11 -eq 'True') { 'DX11' } else { 'DX9' })_Pool$($Snap.PoolSize)_PhysX$($Snap.PhysXLevel)"
+        MaxFps          = [string]$Snap.MaxSmoothedFps
+        DurationMin     = if ($LiveTelemetry -and $LiveTelemetry.WatchMin -gt 0) { $LiveTelemetry.WatchMin } else { $Forensics.DurationMin }
+        CleanExit       = $Forensics.CleanExit
+        MaxVirtualMB    = $Forensics.MaxVirtualMB
+        MaxPhysicalMB   = $Forensics.MaxPhysicalMB
+        LivePeakVasMB   = if ($LiveTelemetry) { $LiveTelemetry.PeakVasMB } else { 0 }
+        LivePeakRamMB   = if ($LiveTelemetry) { $LiveTelemetry.PeakRamMB } else { 0 }
+        PeakGpuTempC    = if ($LiveTelemetry) { $LiveTelemetry.PeakGpuTempC } else { 0 }
+        PeakGpuVramMB   = if ($LiveTelemetry) { $LiveTelemetry.PeakGpuVramMB } else { 0 }
+        LiveAffinityHex = if ($LiveTelemetry) { $LiveTelemetry.AffinityHex } else { '' }
+        LiveHooks       = if ($LiveTelemetry) { @($LiveTelemetry.HooksLoaded) } else { @() }
+        DumpCode        = $Forensics.DumpCode
+        DumpFaultMod    = $Forensics.DumpFaultMod
     }
     $hist = @($entry) + @($hist | Select-Object -First 29)
     $hist | ConvertTo-Json -Depth 4 | Set-Content -Path $HistoryPath -Encoding UTF8
@@ -600,20 +700,27 @@ function Apply-ValidatedRecommendationInteractive {
 }
 
 function Invoke-DoctorReport {
-    param([switch]$AllowPcgwOnline)
+    param([switch]$AllowPcgwOnline, $LiveTelemetry = $null)
     Write-DocBanner "Batman: Arkham City GOTY - Crash Forensics & Session Doctor"
     $snap = Get-ToolkitSnapshot
     $for = Get-ArkhamLogForensics
     $pcgw = Get-ArkhamPcgwAdvisories -ForceRefresh:$AllowPcgwOnline
-    $findings = Build-DeterministicDiagnosis -Snap $snap -Forensics $for
-    Save-SessionHistoryEntry -Snap $snap -Forensics $for | Out-Null
+    $hist = if ($LiveTelemetry) { Save-SessionHistoryEntry -Snap $snap -Forensics $for -LiveTelemetry $LiveTelemetry } else { @(Get-SessionHistoryRecords) }
+    $findings = Build-DeterministicDiagnosis -Snap $snap -Forensics $for -History $hist
+    if (-not $LiveTelemetry) { Save-SessionHistoryEntry -Snap $snap -Forensics $for | Out-Null }
     Export-SanitizedAiPrompt -Snap $snap -Forensics $for -Findings $findings -Pcgw $pcgw | Out-Null
 
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add("SYSTEM SNAPSHOT : $($snap.GpuName) ($($snap.GpuVramGB) GB) | $($snap.CpuName) ($($snap.CpuCores)C/$($snap.CpuThreads)T) | $($snap.PowerState) | Drive=$($snap.InstallDrive)")
     $lines.Add("DISPLAY & SYNC  : $($snap.ScreenRes) @ $($snap.ScreenHz)Hz (Modes: $($snap.SupportedHz -join '/')) | VRR=$($snap.VrrSupported) ($($snap.VrrRange)) | NvDirect=$($snap.NvDisplayActive)")
     $lines.Add("ACTIVE ENGINE   : AllowD3D11=$($snap.AllowD3D11) | PoolSize=$($snap.PoolSize) | Tessellation=$($snap.Tessellation) | PhysX=$($snap.PhysXLevel) | MaxFPS=$($snap.MaxSmoothedFps) | SM5=$($snap.Sm5Status)")
+    if ($snap.FolderExtras -and $snap.FolderExtras.Count -gt 0) {
+        $lines.Add("WIN32 EXTRAS    : $($snap.FolderExtras -join ', ')")
+    }
     $lines.Add("LAST LOG        : $($for.LatestLogName) | Duration=$($for.DurationMin) min | CleanExit=$($for.CleanExit) | PeakVAS=$($for.MaxVirtualMB) MB | PeakPhys=$($for.MaxPhysicalMB) MB | TDRs=$($for.TdrKernelEvents)")
+    if ($LiveTelemetry) {
+        $lines.Add("LIVE TELEMETRY  : Watch=$($LiveTelemetry.WatchMin) min | ProcessVAS=$($LiveTelemetry.PeakVasMB) MB | RAM=$($LiveTelemetry.PeakRamMB) MB | GpuTemp=$($LiveTelemetry.PeakGpuTempC)C | GpuVRAM=$($LiveTelemetry.PeakGpuVramMB) MB | Affinity=0x$($LiveTelemetry.AffinityHex)")
+    }
     if ($for.LatestDumpName) {
         $lines.Add("LAST MINIDUMP   : $($for.LatestDumpName) -> Code=$($for.DumpCode) Fault=$($for.DumpFaultMod) BadPtr=$($for.DumpBadPtr) Markers=[$($for.DumpMarkers -join '; ')]")
     } else {
@@ -647,32 +754,88 @@ function Watch-ArkhamSession {
     Write-DocBanner "Long-Session Watcher & Closed-Loop Optimizer (0 MB VRAM Overhead)"
     $snapBefore = Get-ToolkitSnapshot
     Write-Host "Baseline: D3D11=$($snapBefore.AllowD3D11) | PhysX=$($snapBefore.PhysXLevel) | MaxFPS=$($snapBefore.MaxSmoothedFps) | $($snapBefore.PowerState)" -ForegroundColor Gray
-    Write-Host "Launching Batman: Arkham City GOTY via Steam..." -ForegroundColor Cyan
-    Start-Process "steam://rungameid/200260"
 
+    $existing = Get-Process BatmanAC -ErrorAction SilentlyContinue | Select-Object -First 1
     $started = $false
-    for ($w = 0; $w -lt 24; $w++) {
-        Start-Sleep -Seconds 2
-        if (Get-Process BatmanAC -ErrorAction SilentlyContinue) { $started = $true; break }
+    if ($existing) {
+        Write-Host "[i] BatmanAC.exe (PID $($existing.Id)) is already running - attaching zero-injection telemetry watcher..." -ForegroundColor Cyan
+        $started = $true
+    } else {
+        Write-Host "Launching Batman: Arkham City GOTY via Steam..." -ForegroundColor Cyan
+        Start-Process "steam://rungameid/200260"
+        for ($w = 0; $w -lt 24; $w++) {
+            Start-Sleep -Seconds 2
+            if (Get-Process BatmanAC -ErrorAction SilentlyContinue) { $started = $true; break }
+        }
     }
+
+    $watchStart = Get-Date
+    $peakVasMB = 0.0; $peakRamMB = 0.0; $peakGpuTemp = 0; $peakGpuVram = 0
+    $affHex = ''; $hooksSet = New-Object System.Collections.Generic.HashSet[string]
+    $hasNvSmi = ($null -ne (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue))
+    $sampledMods = $false
+
     if (-not $started) {
         Write-Host "[!] BatmanAC.exe did not start within 48s. Running post-check anyway." -ForegroundColor Yellow
     } else {
-        Write-Host "[OK] BatmanAC.exe running! Watcher idling with 0 MB GPU VRAM impact until exit..." -ForegroundColor Green
-        while (Get-Process BatmanAC -ErrorAction SilentlyContinue) {
+        Write-Host "[OK] BatmanAC.exe running! External telemetry sampling (VAS / RAM / Affinity / GPU Temp) with 0 MB GPU VRAM overhead..." -ForegroundColor Green
+        while ($true) {
+            $proc = Get-Process BatmanAC -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $proc) { break }
+            try {
+                $vas = [Math]::Round($proc.VirtualMemorySize64 / 1MB, 1)
+                $ram = [Math]::Round($proc.WorkingSet64 / 1MB, 1)
+                if ($vas -gt $peakVasMB) { $peakVasMB = $vas }
+                if ($ram -gt $peakRamMB) { $peakRamMB = $ram }
+                if (-not $affHex) {
+                    try { $affHex = [Convert]::ToString([int64]$proc.ProcessorAffinity, 16).ToUpper() } catch {}
+                }
+                if (-not $sampledMods -and ((Get-Date) - $watchStart).TotalSeconds -ge 15) {
+                    $sampledMods = $true
+                    try {
+                        foreach ($mod in $proc.Modules) {
+                            if ($mod.ModuleName -match 'nvcamera32|nvspcap|nahimic|a-volute|rtss|gameoverlayrenderer|d3d11|dxgi|reshade|specialk') {
+                                $hooksSet.Add($mod.ModuleName) | Out-Null
+                            }
+                        }
+                    } catch {}
+                }
+                if ($hasNvSmi) {
+                    try {
+                        $smiLine = & nvidia-smi.exe --query-gpu=temperature.gpu,memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+                        if ($smiLine -match '^(\d+)\s*,\s*(\d+)') {
+                            $gt = [int]$Matches[1]; $gm = [int]$Matches[2]
+                            if ($gt -gt $peakGpuTemp) { $peakGpuTemp = $gt }
+                            if ($gm -gt $peakGpuVram) { $peakGpuVram = $gm }
+                        }
+                    } catch {}
+                }
+            } catch {}
             Start-Sleep -Seconds 5
         }
         Start-Sleep -Seconds 2
     }
-    $res = Invoke-DoctorReport
-    $crit = @($res.Findings | Where-Object { $_.Severity -in @('CRITICAL', 'HIGH') })
+
+    $watchMin = [Math]::Round(((Get-Date) - $watchStart).TotalMinutes, 1)
+    $liveTel = [PSCustomObject]@{
+        WatchMin      = $watchMin
+        PeakVasMB     = $peakVasMB
+        PeakRamMB     = $peakRamMB
+        PeakGpuTempC  = $peakGpuTemp
+        PeakGpuVramMB = $peakGpuVram
+        AffinityHex   = $affHex
+        HooksLoaded   = @($hooksSet)
+    }
+
+    $res = Invoke-DoctorReport -LiveTelemetry $liveTel
+    $crit = @($res.Findings | Where-Object { $_.Severity -in @('CRITICAL', 'HIGH', 'MEDIUM') })
     if ($crit.Count -gt 0) {
         Write-Host "`n[!] Post-Session Auto-Tune found $($crit.Count) actionable issue(s) above." -ForegroundColor Yellow
         if (-not $NoPause) {
             $ans = Read-Host "Apply safe deterministic fix recommendation automatically? [Y/N]"
             if ($ans -match '^[Yy]') {
                 $presetPick = if ($crit.FixKey -contains 'UseCrashProofDx11') { 'DX11_CrashProof_Smooth' } else { 'Auto' }
-                $fpsPick = if ($crit.FixKey -contains 'UseCap72') { 'Cap72' } elseif ($crit.FixKey -contains 'Cap60Battery') { 'Cap60' } else { 'Auto' }
+                $fpsPick = if ($crit.FixKey -contains 'UseCap72') { 'Cap72' } elseif ($crit.FixKey -contains 'Cap60Battery' -or $crit.FixKey -contains 'UseCoolerFpsCap') { 'Cap60' } else { 'Auto' }
                 $rec = [PSCustomObject]@{
                     Preset = $presetPick; FpsMode = $fpsPick; DisablePhysX = $true
                     InstallDxvk = $false; RunWinTweaks = ($crit.FixKey -contains 'RunScript3')

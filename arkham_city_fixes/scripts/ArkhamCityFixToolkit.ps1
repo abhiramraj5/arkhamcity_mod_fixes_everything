@@ -1106,6 +1106,30 @@ function Get-ArkhamInstallAudit {
                   elseif ($upkCurHash) { "Modded ($upkCurSize bytes | Vanilla .bak present: $($upkBakHash -eq $VanillaUpkSha256))" }
                   else { 'Missing' }
 
+    $vanillaWin32 = @(
+        'apexframework_x86.dll','apex_clothing_x86.dll','apex_destructible_x86.dll',
+        'batmanac.com','batmanac.exe','batmanac.exe.cat','batmanac.exe.cdf','batmanac.exe.cfg','batmanac.exe.config',
+        'bmlauncher.exe','bmlauncherutils.dll','cudart32_30_9.dll','deltac32build.bin','dfe','easyhook32.dll',
+        'graphicsgrules.sgr','keymenu4pt_v2.cf','lang.ini','libglesv2.dll','libresample.dll','logo-paul.bmp',
+        'nvtt.dll','ogg.dll','paul.dll','ph0neme_eu.nfs','physxcooking.dll','physxcore.dll','physxdevice.dll',
+        'physxextensions.dll','physxloader.dll','pkadjustcity.ini','pkgappinfo.hal','rldata.dll','steam_api.dll',
+        'steam_appid.txt','streaming_vo_vid32-00.fbrb','vorbis.dll','vorbisenc.dll','vorbisfile.dll','wln_ttx64.sub',
+        'wxmsw28u_adv_vc_custom.dll','wxmsw28u_aui_vc_custom.dll','wxmsw28u_core_vc_custom.dll',
+        'wxmsw28u_html_vc_custom.dll','wxmsw28u_richtext_vc_custom.dll','wxmsw28u_vc_custom.dll',
+        'wxmsw28u_xml_vc_custom.dll','wxmsw28u_xrc_vc_custom.dll','xterrain00pys.bix'
+    )
+    $folderExtras = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in (Get-ChildItem -LiteralPath $win32 -Force -ErrorAction SilentlyContinue)) {
+        $nLow = $entry.Name.ToLowerInvariant()
+        if ($entry.PSIsContainer) {
+            if ($nLow -in @('scripts', 'plugins', 'reshade-shaders', 'mods', 'asi')) { $folderExtras.Add("$($entry.Name)\") }
+        } elseif ($vanillaWin32 -notcontains $nLow) {
+            if ($nLow -notmatch '^batmanac.*\.dxvk-cache$' -and $nLow -notin @('dxvk.conf', 'dxgi.dll.pre_dxvk.bak', 'd3d11.dll.pre_dxvk.bak', 'd3d9.dll.pre_dxvk.bak')) {
+                $folderExtras.Add($entry.Name)
+            }
+        }
+    }
+
     $bmIni = Join-Path $DocCfgDir 'BmEngine.ini'
     $bmLines = if (Test-Path $bmIni) { Get-Content $bmIni } else { @() }
     $bmInputIni = Join-Path $DocCfgDir 'BmInput.ini'
@@ -1143,6 +1167,7 @@ function Get-ArkhamInstallAudit {
         UpkCurHash       = $upkCurHash
         UpkBakHash       = $upkBakHash
         UpkStatus        = $upkStatus
+        FolderExtras     = @($folderExtras | Select-Object -Unique)
         PoolSize         = (Get-IniSectionValue -Lines $bmLines -Section 'TextureStreaming' -Key 'PoolSize')
         HysteresisLimit  = (Get-IniSectionValue -Lines $bmLines -Section 'TextureStreaming' -Key 'HysteresisLimit')
         PermObjectPool   = (Get-IniSectionValue -Lines $bmLines -Section 'Core.System' -Key 'SizeOfPermanentObjectPool')
@@ -2305,6 +2330,7 @@ GAME & MOD HEALTH:
   DX11 Shader Cache (SM5)        : $($Audit.Sm5Status)
   Wrappers / DXVK (Win32)        : $dxvkSummary
   Overhaul / Custom Mod Signals  : $(if ($Audit.HasOverhaulMod) { ($Audit.OverhaulSignals -join ', ') } else { 'None (Standard + Safe Mod Compatible)' })
+  Win32 Folder Non-Vanilla Extras: $(if ($Audit.FolderExtras -and $Audit.FolderExtras.Count -gt 0) { ($Audit.FolderExtras -join ', ') } else { 'None (Clean Win32 Tree)' })
   BmGame.upk                     : $($Audit.UpkStatus)
   Active Config Snapshot         : AllowD3D11=$($Audit.AllowD3D11) | PoolSize=$($Audit.PoolSize) | Hysteresis=$($Audit.HysteresisLimit) | Tessellation=$($Audit.Tessellation) | PhysXLevel=$($Audit.PhysXLevel) | SmoothFPS=$($Audit.SmoothFrameRate) (Max=$($Audit.MaxSmoothedFps)) | MouseSmoothing=$($Audit.MouseSmoothing) | FastBoot=$($Audit.FastBootMovies) | ReadOnly=$($Audit.BmEngineReadOnly)
 
@@ -2407,6 +2433,7 @@ if ($Mode -eq 'SnapshotJson') {
         CpuCores         = $hw.CpuCores
         CpuThreads       = $hw.CpuThreads
         IsHybridCpu      = $hw.IsHybridCpu
+        PCoreMaskHex     = $(if ($hw.IsHybridCpu -and $hw.PCoreMask -gt 0) { [Convert]::ToString([int64]$hw.PCoreMask, 16).ToUpper() } else { '' })
         RamGB            = $hw.RamGB
         PageFileMB       = $hw.PageFileMB
         GpuName          = if ($hw.PrimaryGpu) { $hw.PrimaryGpu.Name } else { 'Unknown' }
@@ -2430,6 +2457,7 @@ if ($Mode -eq 'SnapshotJson') {
         Sm5Status        = if ($audit) { $audit.Sm5Status } else { 'Unknown' }
         DxvkInstalled    = if ($audit) { ($audit.DxvkDlls.Count -gt 0) } else { $false }
         Wrappers         = if ($audit) { @($audit.WrapperMods) } else { @() }
+        FolderExtras     = if ($audit) { @($audit.FolderExtras) } else { @() }
         HasOverhaulMod   = if ($audit) { $audit.HasOverhaulMod } else { $false }
         UpkModded        = if ($audit) { ($audit.UpkStatus -match 'Modded') } else { $false }
         AllowD3D11       = if ($audit) { $audit.AllowD3D11 } else { '' }

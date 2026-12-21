@@ -204,20 +204,22 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
     * Steam LaunchOptions (localconfig.vdf AppID 200260): Original Steam icon
       launches BatmanAC.exe directly with Hybrid CPU P-Core affinity (zero 2nd
       .exe or duplicate shortcut, 100% Steam Overlay & Achievements safe)
-- AI & Crash Doctor, HDD/Battery Checks & Session Watcher [A] (v1.4.0):
+- AI & Crash Doctor, Folder Scan, PCGamingWiki & Session Telemetry [A] (v1.4.1):
     * Automated Crash Forensics (ArkhamCityDoctor.ps1): Parses binary UE3 MDMP
       minidumps (ExceptionStream, ModuleListStream, MemoryListStream), Launch.log
       DevMemory peaks, UE3AutoReportDump*.txt, and Windows Event Viewer crashes
       (Event ID 1000 / LiveKernelEvent 141/1b8) to distinguish active faults
-      from already-resolved historical dumps.
-    * Hardware Storage & Laptop Battery Intelligence: Detects SSD vs spinning HDD
-      (warns on open-world HDD traversal hitching) and laptop AC vs battery
-      (protects clocks & thermals with 60 FPS cap when on battery).
-    * Optional PCGamingWiki Live Advisories: Read-only parse API lookup cached
-      cleanly in backups\pcgw_arkham_cache.json (zero auth/runtime clutter).
-    * Long-Session Watcher (0 MB VRAM Overhead) & session_history.json: Launches
-      and monitors BatmanAC.exe at zero GPU VRAM cost, logging duration, peak
-      VAS, and clean-exit status across sessions.
+      from already-resolved historical dumps and separate overlay vs audio hooks.
+    * Win32 Folder Anomaly Scan, Storage & Battery Intelligence: Audits non-vanilla
+      Binaries\Win32 files/hooks alongside SSD vs spinning HDD (traversal hitches)
+      and laptop AC vs battery clock protection (60 FPS fallback on battery).
+    * Live PCGamingWiki Wikitext Advisories: Parses real MediaWiki revisions API
+      (Issues unresolved & Issues fixed headings/descriptions, cleanly cached in
+      backups\pcgw_arkham_cache.json with zero telemetry or auth clutter).
+    * Long-Session Telemetry Watcher (0 MB VRAM Overhead) & Closed-Loop Trends:
+      Attaches/watches BatmanAC.exe externally sampling VAS/RAM peaks, live
+      P-Core affinity verification, loaded hooks, and GPU thermals (nvidia-smi)
+      into session_history.json to trigger automatic heat/VAS/affinity alerts.
     * Optional Pre-Launch AI Doctor: Auto-detects local Ollama SLMs (e.g.
       phi4-mini / qwen2.5:3b / qwen3:4b) on 127.0.0.1:11434 OR exports a
       privacy-redacted prompt (AI_DIAGNOSTIC_PROMPT.txt + Clipboard) for cloud AI.
