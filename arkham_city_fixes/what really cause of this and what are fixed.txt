@@ -139,11 +139,20 @@ PART 2: WHAT REALLY INTERNALLY CAUSES THE CRASHES, STUTTERS, & BUGS
 PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
 --------------------------------------------------------------------------------
 - Section-Safe INI Engine (preserves BmEngine.ini UTF-8 & UserEngine.ini
-  UTF-16 LE BOM cleanly):
+  UTF-16 LE BOM cleanly, and creates missing INI sections automatically):
     * PoolSize = 2048 MB (safe for 32-bit LAA; 1024-1536 on 3-4GB; 512 on <1.5GB)
     * MemoryMargin = 32 | HysteresisLimit = 0 | SizeOfPermanentObjectPool = 23200000
     * MipFadeInSpeed0/1 = 0 | MipFadeOutSpeed0/1 = 0 (stops blurry texture pop-in)
-    * bInitializeShadersOnDemand = False (pre-init shaders on >=3.5GB / >=4T)
+    * bInitializeShadersOnDemand = False synced across BOTH [Engine.Engine] and
+      [Engine.ISVHacks] (stock DefaultEngine.ini sets ISVHacks=True!)
+    * UserEngine.ini Complete Detail-Flag Mirror: syncs EffectsLevel, UpscaleScreenPercentage=True, plus all
+      10 Rocksteady Launcher detail toggles (DynamicLights/Shadows, LensFlares,
+      LightShafts, Distortion, Reflections, AmbientOcclusion, DepthOfField, Bloom,
+      ScreenPercentage) so MinSpec_DX9 / switching down from Extreme never gets
+      overridden by leftover UserEngine.ini flags or renders unscaled
+    * Active GPU & High-Hz EDID Hardware Guards: cross-checks GPU registry
+      entries against Win32_VideoController to ignore uninstalled phantom GPU
+      keys, and parses VESA EDID 1.4 0xFD offset bits for >255 Hz panels
     * bEnableAsyncDefrag = False | bEnableAsyncReallocation = False
     * OneFrameThreadLag = False on >=6T / >=3.8GB capped <=120 FPS (crisper pacing)
     * bAllowMultiThreadedShaderCompile = True (on >= 4 thread CPUs)
@@ -191,12 +200,11 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
       Console.txt, and custom DLC folders; preserves all custom packages/UPKs,
       keeps INI edits strictly key-level, and advises DX9 mode for Texmod
 - Windows 10/11 Long-Session Stability & Original Steam Shortcut Launch:
-    * Script #3 (Admin): Atomic single-call Set-ProcessMitigation disabling CFG
-      and Mandatory ASLR strictly for BatmanAC.exe & BmLauncher.exe + optional
-      Windows MPO disable (OverlayTestMode=5), GPU TdrDelay=10s (stops 2s DX11
-      driver timeouts), GameDVR Off, Windows Defender folder exclusion (stops
-      real-time .upk/.tfc AV traversal stutters), and active Nahimic audio hook
-      pause (prevents 30-60 min Wwise/DX11 lockups), all tracked & reversible
+    * Script #3 (Admin): Discovers Arkham City via Steam libraryfolders.vdf on
+      any drive (not just C:\), applies atomic CFG/Mandatory ASLR Off for
+      BatmanAC.exe & BmLauncher.exe + optional MPO Off, 10s TDR, GameDVR Off,
+      Defender folder exclusion, and Nahimic audio hook pause — preserving
+      cumulative pre-mod registry/service states for lossless 1-click restore
     * Per-user AppCompatFlags: DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE on
       both BatmanAC.exe & BmLauncher.exe (fixes Win10/11 125-150% DPI scaling)
     * Background Audit: Scans RTSS, Afterburner, Discord, Overwolf, Nahimic,
@@ -204,33 +212,35 @@ PART 3: WHAT ARKHAM_CITY_FIXES ACTUALLY FIXES (FOREGROUND & BACKGROUND)
     * Steam LaunchOptions (localconfig.vdf AppID 200260): Original Steam icon
       launches BatmanAC.exe directly with Hybrid CPU P-Core affinity (zero 2nd
       .exe or duplicate shortcut, 100% Steam Overlay & Achievements safe)
-- AI & Crash Doctor, Folder Scan, PCGamingWiki & Session Telemetry [A] (v1.4.1):
+- AI & Crash Doctor, Folder Scan, PCGamingWiki & Session Telemetry [A] (v1.4.2):
     * Automated Crash Forensics (ArkhamCityDoctor.ps1): Parses binary UE3 MDMP
       minidumps (ExceptionStream, ModuleListStream, MemoryListStream), Launch.log
       DevMemory peaks, UE3AutoReportDump*.txt, and Windows Event Viewer crashes
       (Event ID 1000 / LiveKernelEvent 141/1b8) to distinguish active faults
       from already-resolved historical dumps and separate overlay vs audio hooks.
-    * Win32 Folder Anomaly Scan, Storage & Battery Intelligence: Audits non-vanilla
-      Binaries\Win32 files/hooks alongside SSD vs spinning HDD (traversal hitches)
-      and laptop AC vs battery clock protection (60 FPS fallback on battery).
+    * Win32 Folder Anomaly Scan, Storage, Input & Battery Intelligence: Audits
+      non-vanilla Binaries\Win32 files/hooks alongside SSD vs spinning HDD,
+      Catwoman Quickfire CI_QuickWhip readiness, and laptop AC/battery power state.
     * Live PCGamingWiki Wikitext Advisories: Parses real MediaWiki revisions API
-      (Issues unresolved & Issues fixed headings/descriptions, cleanly cached in
-      backups\pcgw_arkham_cache.json with zero telemetry or auth clutter).
+      (Issues unresolved & Issues fixed headings/descriptions, 24h local cache
+      in backups\pcgw_arkham_cache.json with zero telemetry or auth clutter).
     * Long-Session Telemetry Watcher (0 MB VRAM Overhead) & Closed-Loop Trends:
-      Attaches/watches BatmanAC.exe externally sampling VAS/RAM peaks, live
-      P-Core affinity verification, loaded hooks, and GPU thermals (nvidia-smi)
-      into session_history.json to trigger automatic heat/VAS/affinity alerts.
+      Attaches/watches BatmanAC.exe (Steam + Epic/GOG) using 32-bit WOW64
+      CreateToolhelp32Snapshot module inspection, sampling VAS/RAM peaks, live
+      P-Core affinity, loaded hooks, and GPU thermals (nvidia-smi) into
+      session_history.json (idle Analyze scans deduplicated; Watch records preserved).
     * Optional Pre-Launch AI Doctor: Auto-detects local Ollama SLMs (e.g.
       phi4-mini / qwen2.5:3b / qwen3:4b) on 127.0.0.1:11434 OR exports a
-      privacy-redacted prompt (AI_DIAGNOSTIC_PROMPT.txt + Clipboard) for cloud AI.
+      privacy-redacted prompt (AI_DIAGNOSTIC_PROMPT.txt + Clipboard, redacting
+      userprofile, Documents, PC name & Steam ID) for cloud AI.
       AI NEVER writes raw INIs directly: outputs are strictly JSON-whitelisted
       (PhysX forced Off) and Ollama GPU weights unload (keep_alive: 0) before play.
-- Backups & SaveData Softlock Protection [9]:
+- Backups & SaveData Softlock Protection [9] & Lossless Steam Rollback:
     * Permanent backups of all 5 INIs, localconfig.vdf, shaders, BmGame.upk
       (pre_toolkit.bak), PLUS both Documents\SaveData and actual active Steam
       Cloud saves (Steam\userdata\...\200260\remote\Save*.sgd) with rolling
       snapshots [9] to recover from boss/autosave traps; 1-click full restore
-      via script #2.
+      via script #2 or Menu [3] (keeping interactive Steam VDF rollback).
     * Option [C] cleans personal backups, launchers, and diagnostic reports
       before zipping for Nexus Mods or GitHub upload.
 ================================================================================

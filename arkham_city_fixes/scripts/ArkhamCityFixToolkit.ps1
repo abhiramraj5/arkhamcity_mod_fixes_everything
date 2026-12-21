@@ -30,7 +30,8 @@ param(
     [switch]$PatchSteamLaunch = $true,
     [switch]$SkipCatwomanFix,
     [switch]$SkipNvidiaProfile,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [switch]$SkipEndPause
 )
 
 $ErrorActionPreference = 'Stop'
@@ -284,7 +285,8 @@ function Get-DisplayVrrRange {
         if ($ugp -and $ugp -match 'VRROptimizeEnable=1') { $res.WindowsVrrOpt = $true }
     } catch {}
     try {
-        $mons = @(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction SilentlyContinue)
+        $mons = @(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction SilentlyContinue | Where-Object { $_.Active -ne $false })
+        if ($mons.Count -eq 0) { $mons = @(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction SilentlyContinue) }
         foreach ($activeMon in $mons) {
             $inst = [string]$activeMon.InstanceName
             $baseKey = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($inst -replace '_0$','')"
@@ -298,8 +300,11 @@ function Get-DisplayVrrRange {
                 if ($edid[$off] -eq 0 -and $edid[$off+1] -eq 0 -and $edid[$off+2] -eq 0) {
                     $tag = $edid[$off+3]
                     if ($tag -eq 0xFD) {
+                        $flags = [int]$edid[$off+4]
                         $minV = [int]$edid[$off+5]; $maxV = [int]$edid[$off+6]
-                        if ($minV -ge 24 -and $maxV -gt $minV -and $minV -le 75) {
+                        if (($flags -band 0x01) -ne 0) { $minV += 255 }
+                        if (($flags -band 0x02) -ne 0) { $maxV += 255 }
+                        if ($minV -ge 24 -and $maxV -gt $minV -and $minV -le 75 -and $maxV -le 540) {
                             $foundVrr = $true; $foundRange = "${minV}-${maxV} Hz"
                         }
                     } elseif ($tag -eq 0xFE -or $tag -eq 0xFC) {
@@ -456,11 +461,28 @@ function Get-PrimaryScreenInfo {
 
 function Get-GpuInventory {
     $gpus = @()
+    $activeControllers = @()
+    try {
+        $activeControllers = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -and $_.Status -ne 'Error' })
+    } catch {}
+
     $regBase = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
     if (Test-Path $regBase) {
         Get-ChildItem $regBase -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object {
             $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
             if ($p.DriverDesc) {
+                $desc = [string]$p.DriverDesc
+                $matchId = [string]$p.MatchingDeviceId
+                if ($activeControllers.Count -gt 0) {
+                    $isPresent = $false
+                    foreach ($vc in $activeControllers) {
+                        $pnp = [string]$vc.PNPDeviceID
+                        if (($matchId -and $pnp -and $pnp.StartsWith($matchId, [System.StringComparison]::OrdinalIgnoreCase)) -or ($vc.Name -eq $desc)) {
+                            $isPresent = $true; break
+                        }
+                    }
+                    if (-not $isPresent) { return }
+                }
                 $vramBytes = 0L
                 if ($p.'HardwareInformation.qwMemorySize' -is [int64] -or $p.'HardwareInformation.qwMemorySize' -is [uint64] -or $p.'HardwareInformation.qwMemorySize' -is [int]) {
                     $vramBytes = [int64]$p.'HardwareInformation.qwMemorySize'
@@ -470,7 +492,6 @@ function Get-GpuInventory {
                     $vramBytes = [int64]$p.'HardwareInformation.MemorySize'
                 }
                 $vramGB = [Math]::Round($vramBytes / 1GB, 2)
-                $desc = [string]$p.DriverDesc
                 $gpus += [PSCustomObject]@{
                     Name          = $desc
                     VramGB        = $vramGB
@@ -488,17 +509,18 @@ function Get-GpuInventory {
     $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
     if ($smi) {
         try {
-            $out = & $smi.Source --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>$null | Select-Object -First 1
-            if ($out) {
-                $parts = $out -split ','
+            $smiRows = @(& $smi.Source --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>$null | Where-Object { $_ })
+            foreach ($row in $smiRows) {
+                $parts = $row -split ','
                 if ($parts.Count -ge 3) {
-                    $nvDrv = $parts[1].Trim()
-                    $nvMb = [double](($parts[2] -replace '[^\d.]', '').Trim())
-                    foreach ($g in $gpus) {
-                        if ($g.IsNvidia) {
-                            $g | Add-Member -NotePropertyName ShortDriver -NotePropertyValue $nvDrv -Force
-                            if ($nvMb -gt 0) { $g.VramGB = [Math]::Round($nvMb / 1024, 2) }
-                        }
+                    $nvName = $parts[0].Trim()
+                    $nvDrv  = $parts[1].Trim()
+                    $nvMb   = [double](($parts[2] -replace '[^\d.]', '').Trim())
+                    $matched = @($gpus | Where-Object { $_.IsNvidia -and ($smiRows.Count -eq 1 -or $_.Name -eq $nvName -or $_.Name -like "*$nvName*") })
+                    if ($matched.Count -eq 0 -and $smiRows.Count -eq 1) { $matched = @($gpus | Where-Object { $_.IsNvidia }) }
+                    foreach ($g in $matched) {
+                        $g | Add-Member -NotePropertyName ShortDriver -NotePropertyValue $nvDrv -Force
+                        if ($nvMb -gt 0) { $g.VramGB = [Math]::Round($nvMb / 1024, 2) }
                     }
                 }
             }
@@ -1037,9 +1059,14 @@ function Get-ArkhamInstallAudit {
         default { if (Test-Path (Join-Path $win32 'steam_api.dll')) { 'Steam (Custom/Modified)' } else { 'Other/Unknown' } }
     }
     $bytes = [System.IO.File]::ReadAllBytes($exePath)
-    $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
-    $chars = [BitConverter]::ToUInt16($bytes, $peOff + 22)
-    $isLAA = (($chars -band 0x0020) -ne 0)
+    $isLAA = $false
+    if ($bytes.Length -ge 0x40) {
+        $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+        if ($peOff -ge 0 -and ($peOff + 24) -le $bytes.Length) {
+            $chars = [BitConverter]::ToUInt16($bytes, $peOff + 22)
+            $isLAA = (($chars -band 0x0020) -ne 0)
+        }
+    }
 
     $cooked = Join-Path $InstallDir 'BmGame\CookedPCConsole'
     $sm5Path = Join-Path $cooked 'GlobalShaderCache-PC-D3D-SM5.bin'
@@ -1109,8 +1136,8 @@ function Get-ArkhamInstallAudit {
     $vanillaWin32 = @(
         'apexframework_x86.dll','apex_clothing_x86.dll','apex_destructible_x86.dll',
         'batmanac.com','batmanac.exe','batmanac.exe.cat','batmanac.exe.cdf','batmanac.exe.cfg','batmanac.exe.config',
-        'bmlauncher.exe','bmlauncherutils.dll','cudart32_30_9.dll','deltac32build.bin','dfe','easyhook32.dll',
-        'graphicsgrules.sgr','keymenu4pt_v2.cf','lang.ini','libglesv2.dll','libresample.dll','logo-paul.bmp',
+        'binkw32.dll','bmlauncher.exe','bmlauncherutils.dll','cudart32_30_9.dll','deltac32build.bin','dfe','easyhook32.dll',
+        'eossdk-win32-shipping.dll','galaxy.dll','galaxy32.dll','graphicsgrules.sgr','keymenu4pt_v2.cf','lang.ini','libglesv2.dll','libresample.dll','logo-paul.bmp',
         'nvtt.dll','ogg.dll','paul.dll','ph0neme_eu.nfs','physxcooking.dll','physxcore.dll','physxdevice.dll',
         'physxextensions.dll','physxloader.dll','pkadjustcity.ini','pkgappinfo.hal','rldata.dll','steam_api.dll',
         'steam_appid.txt','streaming_vo_vid32-00.fbrb','vorbis.dll','vorbisenc.dll','vorbisfile.dll','wln_ttx64.sub',
@@ -1134,6 +1161,14 @@ function Get-ArkhamInstallAudit {
     $bmLines = if (Test-Path $bmIni) { Get-Content $bmIni } else { @() }
     $bmInputIni = Join-Path $DocCfgDir 'BmInput.ini'
     $inLines = if (Test-Path $bmInputIni) { Get-Content $bmInputIni } else { @() }
+    $uiPath = Join-Path $DocCfgDir 'UserInput.ini'
+    $catwomanReady = $false
+    if (Test-Path $uiPath) {
+        try {
+            $uiInfo = Read-FileWithEncoding -Path $uiPath
+            $catwomanReady = (($uiInfo.Lines -join "`n") -match 'CI_QuickWhip')
+        } catch {}
+    }
 
     $fsoBypass = $false
     $highDpiAware = $false
@@ -1179,6 +1214,7 @@ function Get-ArkhamInstallAudit {
         MaxSmoothedFps   = (Get-IniSectionValue -Lines $bmLines -Section 'Engine.Engine' -Key 'MaxSmoothedFrameRate')
         MtShaderCompile  = (Get-IniSectionValue -Lines $bmLines -Section 'DevOptions.Shaders' -Key 'bAllowMultiThreadedShaderCompile')
         MouseSmoothing   = (Get-IniSectionValue -Lines $inLines -Section 'Engine.PlayerInput' -Key 'bEnableMouseSmoothing')
+        CatwomanFixReady = $catwomanReady
         FastBootMovies   = $fastBootState
         FsoDisabled      = $fsoBypass
         HighDpiAware     = $highDpiAware
@@ -1213,6 +1249,7 @@ function Set-IniValuesBySection {
     $out = New-Object System.Collections.Generic.List[string]
     $curSec = ''
     $applied = @{}
+    $seenSections = @{}
     foreach ($sec in $SectionUpdates.Keys) { $applied[$sec] = @{} }
 
     foreach ($line in $info.Lines) {
@@ -1237,6 +1274,7 @@ function Set-IniValuesBySection {
                 }
             }
             $curSec = $Matches[1]
+            $seenSections[$curSec] = $true
             $out.Add($line)
             continue
         }
@@ -1278,6 +1316,17 @@ function Set-IniValuesBySection {
             }
             foreach ($p in $pendingEnd) { $out.Add($p) }
             foreach ($b in $blanksEnd) { $out.Add($b) }
+        }
+    }
+
+    foreach ($sec in $SectionUpdates.Keys) {
+        if (-not $seenSections.ContainsKey($sec)) {
+            if ($out.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($out[$out.Count - 1])) { $out.Add("") }
+            $out.Add("[$sec]")
+            foreach ($k in $SectionUpdates[$sec].Keys) {
+                $out.Add("$k=$($SectionUpdates[$sec][$k])")
+                $applied[$sec][$k] = $true
+            }
         }
     }
 
@@ -1507,6 +1556,9 @@ function Get-PresetMeta {
             PhysXGpuHeapSize           = '64'
             PhysXMeshCacheSize         = '8'
         }
+        'Engine.ISVHacks' = [ordered]@{
+            bInitializeShadersOnDemand = $initOnDemand
+        }
         'Engine.GameEngine' = [ordered]@{
             bSmoothFrameRate     = $fps.Smooth
             MinSmoothedFrameRate = $fps.Min
@@ -1521,6 +1573,7 @@ function Get-PresetMeta {
             AllowD3D11                             = 'True'
             DetailMode                             = '2'
             ScreenPercentage                       = '100.000000'
+            UpscaleScreenPercentage                = 'True'
             MaxAnisotropy                          = '16'
             PostProcessAAType                      = '3'
             MultisampleMode                        = 'FXAA-HI'
@@ -1626,6 +1679,16 @@ function Get-PresetMeta {
         }
     }
 
+    $effectsLvl = switch ($PresetName) {
+        'DX11_MaxSmooth_RTX'        { '4' }
+        'DX11_CrashProof_Smooth'    { '3' }
+        'DX11_Balanced_Tessellation'{ '3' }
+        'DX9_UltraStable_Smooth'    { '3' }
+        'Balanced4GB_DX9'           { '2' }
+        'MinSpec_DX9'               { '0' }
+        default                     { '3' }
+    }
+
     $user = @{
         'SystemSettings' = [ordered]@{
             Fullscreen                             = $bm['SystemSettings']['Fullscreen']
@@ -1634,15 +1697,38 @@ function Get-PresetMeta {
             AllowD3D11                             = $bm['SystemSettings']['AllowD3D11']
             ResX                                   = $bm['SystemSettings']['ResX']
             ResY                                   = $bm['SystemSettings']['ResY']
+            EffectsLevel                           = $effectsLvl
+            ScreenPercentage                       = $bm['SystemSettings']['ScreenPercentage']
+            UpscaleScreenPercentage                = 'True'
+            MaxAnisotropy                          = $bm['SystemSettings']['MaxAnisotropy']
+            PostProcessAAType                      = $bm['SystemSettings']['PostProcessAAType']
             MultisampleMode                        = $bm['SystemSettings']['MultisampleMode']
+            DynamicLights                          = $bm['SystemSettings']['DynamicLights']
+            DynamicShadows                         = $bm['SystemSettings']['DynamicShadows']
+            LightEnvironmentShadows                = $bm['SystemSettings']['LightEnvironmentShadows']
+            FogVolumes                             = $bm['SystemSettings']['FogVolumes']
+            LensFlares                             = $bm['SystemSettings']['LensFlares']
+            bAllowLightShafts                      = $bm['SystemSettings']['bAllowLightShafts']
+            Distortion                             = $bm['SystemSettings']['Distortion']
+            Reflections                            = $bm['SystemSettings']['Reflections']
+            DepthOfField                           = $bm['SystemSettings']['DepthOfField']
+            Bloom                                  = $bm['SystemSettings']['Bloom']
             MotionBlur                             = 'False'
             AmbientOcclusion                       = $bm['SystemSettings']['AmbientOcclusion']
             DetailMode                             = $bm['SystemSettings']['DetailMode']
             MaxShadowResolution                    = $bm['SystemSettings']['MaxShadowResolution']
             TessellationAdaptivePixelsPerTriangle  = $bm['SystemSettings']['TessellationAdaptivePixelsPerTriangle']
+            OneFrameThreadLag                      = $bm['SystemSettings']['OneFrameThreadLag']
         }
         'Engine.Engine' = [ordered]@{
-            PhysXLevel = $bm['Engine.Engine']['PhysXLevel']
+            bSmoothFrameRate           = $fps.Smooth
+            MinSmoothedFrameRate       = $fps.Min
+            MaxSmoothedFrameRate       = $fps.Max
+            bInitializeShadersOnDemand = $initOnDemand
+            PhysXLevel                 = $bm['Engine.Engine']['PhysXLevel']
+        }
+        'Engine.ISVHacks' = [ordered]@{
+            bInitializeShadersOnDemand = $initOnDemand
         }
         'DevOptions.Shaders' = [ordered]@{
             bAllowMultiThreadedShaderCompile = $mtShaders
@@ -2283,6 +2369,9 @@ function Write-DiagnosticReport {
         $warnings += "[!] Laptop is currently running ON BATTERY ($($Hw.PowerState.ChargePct)%): plug in AC charger before gaming, or use 60 FPS cap to avoid GPU clock throttling."
     }
 
+    if (-not $Audit.CatwomanFixReady) {
+        $warnings += "[i] Catwoman Quickfire Disarm bind (CI_QuickWhip) missing in UserInput.ini: use Setup [1] or Menu [7] -> [1] to restore it."
+    }
     $dxvkSummary = if ($Audit.DxvkDlls.Count -gt 0) { ($Audit.DxvkDlls -join ', ') } elseif ($Audit.WrapperMods.Count -gt 0) { ($Audit.WrapperMods -join ', ') } else { 'Not Installed (Pure Native D3D)' }
     $presetName = if ($PresetMeta) { $PresetMeta.Name } else { 'Audit Only (No Changes Written)' }
     $presetDesc = if ($PresetMeta) { $PresetMeta.Description } else { 'Current on-disk state' }
@@ -2332,7 +2421,7 @@ GAME & MOD HEALTH:
   Overhaul / Custom Mod Signals  : $(if ($Audit.HasOverhaulMod) { ($Audit.OverhaulSignals -join ', ') } else { 'None (Standard + Safe Mod Compatible)' })
   Win32 Folder Non-Vanilla Extras: $(if ($Audit.FolderExtras -and $Audit.FolderExtras.Count -gt 0) { ($Audit.FolderExtras -join ', ') } else { 'None (Clean Win32 Tree)' })
   BmGame.upk                     : $($Audit.UpkStatus)
-  Active Config Snapshot         : AllowD3D11=$($Audit.AllowD3D11) | PoolSize=$($Audit.PoolSize) | Hysteresis=$($Audit.HysteresisLimit) | Tessellation=$($Audit.Tessellation) | PhysXLevel=$($Audit.PhysXLevel) | SmoothFPS=$($Audit.SmoothFrameRate) (Max=$($Audit.MaxSmoothedFps)) | MouseSmoothing=$($Audit.MouseSmoothing) | FastBoot=$($Audit.FastBootMovies) | ReadOnly=$($Audit.BmEngineReadOnly)
+  Active Config Snapshot         : AllowD3D11=$($Audit.AllowD3D11) | PoolSize=$($Audit.PoolSize) | Hysteresis=$($Audit.HysteresisLimit) | Tessellation=$($Audit.Tessellation) | PhysXLevel=$($Audit.PhysXLevel) | SmoothFPS=$($Audit.SmoothFrameRate) (Max=$($Audit.MaxSmoothedFps)) | MouseSmoothing=$($Audit.MouseSmoothing) | CatwomanFix=$($Audit.CatwomanFixReady) | FastBoot=$($Audit.FastBootMovies) | ReadOnly=$($Audit.BmEngineReadOnly)
 
 APPLIED PRESET:
   Profile    : $presetName
@@ -2402,7 +2491,8 @@ function Invoke-Restore {
 function Invoke-CleanForPublicShare {
     Write-Banner "Clean Personal Logs & Backups Before Sharing"
     Write-Host "Removes personal generated files inside arkham_city_fixes\:" -ForegroundColor Yellow
-    Write-Host "  - backups\ , launchers\ , DIAGNOSTIC_REPORT.txt , .tmp_*"
+    Write-Host "  - backups\ (INIs, SaveData snapshots, nvdrs backup, AI prompt, session_history, pcgw cache)"
+    Write-Host "  - launchers\ , DIAGNOSTIC_REPORT.txt , .tmp_download , .tmp_dxvk"
     Write-Host "(Your game folder and Documents\_arkham_city_fixes_backups\ stay intact.)" -ForegroundColor Gray
     $ans = Read-Host "`nProceed? [Y/N]"
     if ($ans -match '^[Yy]') {
@@ -2423,6 +2513,11 @@ if ($Mode -eq 'SnapshotJson') {
     $audit = if ($installDir) { Get-ArkhamInstallAudit -InstallDir $installDir -DocCfgDir $docCfgDir } else { $null }
     $steamOpt = Get-SteamLaunchOptionStatus
     $driveInfo = if ($installDir) { Get-DriveMediaType -TargetPath $installDir } else { [PSCustomObject]@{ DriveLetter = ''; MediaType = 'Unknown' } }
+    [int[]]$supHzArr = @(); if ($hw.ScreenSupportedHz) { [int[]]$supHzArr = @($hw.ScreenSupportedHz) }
+    [string[]]$wrapArr = @(); if ($audit -and $audit.WrapperMods) { [string[]]$wrapArr = @($audit.WrapperMods | Where-Object { $_ }) }
+    [string[]]$extraArr = @(); if ($audit -and $audit.FolderExtras) { [string[]]$extraArr = @($audit.FolderExtras | Where-Object { $_ }) }
+    [string[]]$ovArr = @(); if ($hw.ActiveOverlays) { [string[]]$ovArr = @($hw.ActiveOverlays | Where-Object { $_ }) }
+    [string[]]$audArr = @(); if ($hw.AudioInjectorHooks) { [string[]]$audArr = @($hw.AudioInjectorHooks | Where-Object { $_ }) }
     $snap = [ordered]@{
         StoreType        = if ($audit) { $audit.StoreType } else { 'NotFound' }
         Version          = if ($audit) { $audit.FileVersion } else { '' }
@@ -2443,7 +2538,7 @@ if ($Mode -eq 'SnapshotJson') {
         OnBattery        = if ($hw.PowerState) { $hw.PowerState.OnBattery } else { $false }
         ScreenRes        = "$($hw.ScreenWidth)x$($hw.ScreenHeight)"
         ScreenHz         = $hw.ScreenHz
-        SupportedHz      = @($hw.ScreenSupportedHz)
+        SupportedHz      = $supHzArr
         VrrSupported     = ($hw.VrrInfo -and $hw.VrrInfo.VrrSupported)
         VrrRange         = if ($hw.VrrInfo) { $hw.VrrInfo.VrrRange } else { 'None' }
         NvDisplayActive  = ($hw.NvDrs -and $hw.NvDrs.NvidiaDisplayActive)
@@ -2452,12 +2547,13 @@ if ($Mode -eq 'SnapshotJson') {
         TdrDelaySec      = $hw.TdrDelaySec
         GameDvrEnabled   = $hw.GameDvrEnabled
         HighDpiAware     = if ($audit) { $audit.HighDpiAware } else { $false }
+        CatwomanFixReady = if ($audit) { $audit.CatwomanFixReady } else { $true }
         SteamDirectBoot  = ($steamOpt.Found -and ($steamOpt.LaunchOptions -match 'BatmanAC\.exe'))
         SteamOverlayOff  = $steamOpt.SteamOverlayDisabled
         Sm5Status        = if ($audit) { $audit.Sm5Status } else { 'Unknown' }
         DxvkInstalled    = if ($audit) { ($audit.DxvkDlls.Count -gt 0) } else { $false }
-        Wrappers         = if ($audit) { @($audit.WrapperMods) } else { @() }
-        FolderExtras     = if ($audit) { @($audit.FolderExtras) } else { @() }
+        Wrappers         = $wrapArr
+        FolderExtras     = $extraArr
         HasOverhaulMod   = if ($audit) { $audit.HasOverhaulMod } else { $false }
         UpkModded        = if ($audit) { ($audit.UpkStatus -match 'Modded') } else { $false }
         AllowD3D11       = if ($audit) { $audit.AllowD3D11 } else { '' }
@@ -2466,8 +2562,8 @@ if ($Mode -eq 'SnapshotJson') {
         PhysXLevel       = if ($audit) { $audit.PhysXLevel } else { '' }
         SmoothFPS        = if ($audit) { $audit.SmoothFrameRate } else { '' }
         MaxSmoothedFps   = if ($audit) { $audit.MaxSmoothedFps } else { '' }
-        ActiveOverlays   = @($hw.ActiveOverlays)
-        AudioHooks       = @($hw.AudioInjectorHooks)
+        ActiveOverlays   = $ovArr
+        AudioHooks       = $audArr
     }
     $snap | ConvertTo-Json -Depth 4
     exit 0
@@ -2501,119 +2597,128 @@ if ($Mode -eq 'ApplyShaderFix') {
 }
 
 if ($Mode -eq 'Menu') {
-    Write-Banner "Batman: Arkham City GOTY - Universal 1-Click Fix Pack"
-    Write-Host "All-Spec Support: RTX 20/30/40/50, GTX, AMD Radeon RX, Intel Arc, Min-Spec iGPU," -ForegroundColor Gray
-    Write-Host "Intel i5/i7/i9/Core Ultra & AMD Ryzen 5/7/9 | Unlocked >60 FPS & DX11 Crash Fixes" -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  [1] Apply Universal Crash-Proof Fixes (Steam Shortcut, Shaders, Fast-Boot & Gameplay)" -ForegroundColor White
-    Write-Host "  [2] Apply Windows Stability Tweaks Only (CFG/ASLR Off + MPO - Admin UAC)"
-    Write-Host "  [3] Restore All Original Settings, Steam Launch Options & Uninstall Wrappers"
-    Write-Host "  [4] Install/Restore DX11 Lighting Shader Fix (GlobalShaderCache-PC-D3D-SM5)"
-    Write-Host "  [5] Optional DXVK Manager (D3D11/D3D9 -> Vulkan for AMD / Intel Arc / Stutter)"
-    Write-Host "  [6] BmGame.upk / Faster Gliding Mod Guard & Installer"
-    Write-Host "  [7] Input & Controller Fixes (Catwoman Quickfire Disarm + Camera Spin Fix)"
-    Write-Host "  [8] Open Stock Settings Launcher (BmLauncher) / Calendar Man Guide / Runtimes"
-    Write-Host "  [9] Backup / Restore SaveData Snapshot (Softlock & Autosave Protection)"
-    Write-Host "  [A] AI & Crash Doctor (Minidump Forensics, Session Watcher, PCGamingWiki & Ollama/Cloud)" -ForegroundColor Cyan
-    Write-Host "  [C] Clean Personal Backups/Reports Before Sharing Publicly"
-    Write-Host "  [0] Exit"
-    $topChoice = Read-Host "`nSelect [1-9, A, C, 0]"
-    switch ($topChoice.ToUpper()) {
-        'A' {
-            $docScript = Join-Path $ScriptRoot 'ArkhamCityDoctor.ps1'
-            if (Test-Path $docScript) {
-                $docArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $docScript, '-Mode', 'Menu')
-                if ($autoDir) { $docArgs += @('-GamePath', $autoDir) }
-                & powershell @docArgs
-            } else {
-                Write-Host "[!] ArkhamCityDoctor.ps1 not found." -ForegroundColor Yellow
-                if (-not $NoPause) { Read-Host "Press Enter to exit" }
+    while ($true) {
+        $hw = Get-HardwareProfile
+        $autoDir = Find-ArkhamCityInstallPath -PreferredPath $GamePath
+        $goSetup = $false
+        Write-Banner "Batman: Arkham City GOTY - Universal 1-Click Fix Pack (v1.4.2)"
+        Write-Host "All-Spec Support: RTX 20/30/40/50, GTX, AMD Radeon RX, Intel Arc, Min-Spec iGPU," -ForegroundColor Gray
+        Write-Host "Intel i5/i7/i9/Core Ultra & AMD Ryzen 5/7/9 | Unlocked >60 FPS & DX11 Crash Fixes" -ForegroundColor Gray
+        Write-Host ""
+        Write-Host "  [1] Apply Universal Crash-Proof Fixes (Steam Shortcut, Shaders, Fast-Boot & Gameplay)" -ForegroundColor White
+        Write-Host "  [2] Apply Windows Stability Tweaks Only (CFG/ASLR Off + MPO - Admin UAC)"
+        Write-Host "  [3] Restore All Original Settings, Steam Launch Options & Uninstall Wrappers"
+        Write-Host "  [4] Install/Restore DX11 Lighting Shader Fix (GlobalShaderCache-PC-D3D-SM5)"
+        Write-Host "  [5] Optional DXVK Manager (D3D11/D3D9 -> Vulkan for AMD / Intel Arc / Stutter)"
+        Write-Host "  [6] BmGame.upk / Faster Gliding Mod Guard & Installer"
+        Write-Host "  [7] Input & Controller Fixes (Catwoman Quickfire Disarm + Camera Spin Fix)"
+        Write-Host "  [8] Open Stock Settings Launcher (BmLauncher) / Calendar Man Guide / Runtimes"
+        Write-Host "  [9] Backup / Restore SaveData Snapshot (Softlock & Autosave Protection)"
+        Write-Host "  [A] AI & Crash Doctor (Minidump Forensics, Session Watcher, PCGamingWiki & Ollama/Cloud)" -ForegroundColor Cyan
+        Write-Host "  [C] Clean Personal Backups/Reports Before Sharing Publicly"
+        Write-Host "  [0] Exit"
+        $topChoice = (Read-Host "`nSelect [1-9, A, C, 0]").Trim().ToUpper()
+        switch ($topChoice) {
+            '1' { $goSetup = $true }
+            'A' {
+                $docScript = Join-Path $ScriptRoot 'ArkhamCityDoctor.ps1'
+                if (Test-Path $docScript) {
+                    $docArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $docScript, '-Mode', 'Menu')
+                    if ($autoDir) { $docArgs += @('-GamePath', $autoDir) }
+                    & powershell @docArgs
+                } else {
+                    Write-Host "[!] ArkhamCityDoctor.ps1 not found." -ForegroundColor Yellow
+                    if (-not $NoPause) { Read-Host "Press Enter to continue" }
+                }
             }
-            exit 0
-        }
-        '2' {
-            $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
-            $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`""
-            if ($autoDir) { $argStr += " -InstallDir `"$autoDir`"" }
-            Start-Process powershell -Verb RunAs -ArgumentList $argStr
-            exit 0
-        }
-        '3' {
-            $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
-            Invoke-Restore -InstallDir $installDir -DocCfgDir $docCfgDir
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
-        }
-        '4' {
-            $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
-            Install-Dx11ShaderFix -InstallDir $installDir
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
-        }
-        '5' {
-            $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
-            $recDxFps = (Get-FpsConfig -FpsMode 'Auto' -Hw $hw).DriverTargetFps
-            Write-Host "`n  [1] Install DXVK for DirectX 11 (x32 d3d11.dll + dxgi.dll + dxvk.conf @ ${recDxFps} FPS)"
-            Write-Host "  [2] Install DXVK for DirectX 9  (x32 d3d9.dll + dxvk.conf @ ${recDxFps} FPS)"
-            Write-Host "  [3] Remove DXVK from Binaries\Win32"
-            $dxChoice = Read-Host "Choose [1-3]"
-            if ($dxChoice -eq '1') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx11' -TargetFps $recDxFps }
-            elseif ($dxChoice -eq '2') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx9' -TargetFps $recDxFps }
-            elseif ($dxChoice -eq '3') { Remove-DxvkWrapper -InstallDir $installDir }
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
-        }
-        '6' {
-            $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
-            Invoke-UpkModManager -InstallDir $installDir
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
-        }
-        '7' {
-            Backup-ConfigFiles -DocCfgDir $docCfgDir | Out-Null
-            Write-Host "`n  [1] Fix Catwoman Quickfire Disarm Missing Keybind (UserInput.ini)"
-            Write-Host "  [2] Disable Joystick Polling (Fix Phantom Camera Spin - Mouse+KB Only)"
-            Write-Host "  [3] Re-Enable Controller / Joystick Polling (Default AllowJoystickInput=1)"
-            $inChoice = Read-Host "Choose [1-3]"
-            if ($inChoice -eq '1') { Invoke-CatwomanQuickfireFix -DocCfgDir $docCfgDir }
-            elseif ($inChoice -eq '2') { Set-JoystickInputSetting -DocCfgDir $docCfgDir -Value '0' }
-            elseif ($inChoice -eq '3') { Set-JoystickInputSetting -DocCfgDir $docCfgDir -Value '1' }
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
-        }
-        '8' {
-            $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
-            Write-Host "`n  [1] Open Stock BmLauncher.exe Settings Window"
-            Write-Host "  [2] Show Gameplay Softlock, Audio Crackle & Calendar Man Achievement Guide"
-            Write-Host "  [3] Repair Missing DirectX June 2010 / VC++ x86 Runtimes (from Game Setup)"
-            $tChoice = Read-Host "Choose [1-3]"
-            if ($tChoice -eq '1') {
-                $bmL = Join-Path $installDir 'Binaries\Win32\BmLauncher.exe'
-                if (Test-Path $bmL) { Start-Process $bmL -WorkingDirectory (Join-Path $installDir 'Binaries\Win32') }
-                else { Write-Host "[!] BmLauncher.exe not found." -ForegroundColor Yellow }
-            } elseif ($tChoice -eq '2') {
-                Show-GameplayBugsAndCalendarManGuide
-            } elseif ($tChoice -eq '3') {
-                $dxSetup = Join-Path $installDir 'Setup\DxRedist\DXSetup.exe'
-                $vcSetup = Join-Path $installDir 'Setup\VCRedist_x86.exe'
-                if (Test-Path $dxSetup) { Write-Host "Running DirectX Redist..." -ForegroundColor Cyan; Start-Process $dxSetup -ArgumentList '/silent' -Wait }
-                if (Test-Path $vcSetup) { Write-Host "Running VC++ x86 Redist..." -ForegroundColor Cyan; Start-Process $vcSetup -ArgumentList '/Q:A' -Wait }
-                Write-Host "[OK] Runtime check complete." -ForegroundColor Green
+            '2' {
+                $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
+                $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`""
+                if ($autoDir) { $argStr += " -InstallDir `"$autoDir`"" }
+                Start-Process powershell -Verb RunAs -ArgumentList $argStr -Wait
             }
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
+            '3' {
+                $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
+                Invoke-Restore -InstallDir $installDir -DocCfgDir $docCfgDir
+                $winBak = Join-Path $BackupRoot 'windows_tweaks_backup.json'
+                if ((Test-Path $winBak) -or ($hw.CfgExeState -eq 'OFF')) {
+                    $wAns = Read-Host "`nAlso revert Windows 10/11 tweaks (CFG/ASLR, MPO, TDR, GameDVR, Defender exclusion - Admin UAC)? [Y/N] (Enter = N)"
+                    if ($wAns -match '^[Yy]') {
+                        $adminScript = Join-Path $ScriptRoot 'Apply-WindowsTweaks.ps1'
+                        $rArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`" -Restore -SkipEndPause"
+                        if ($installDir) { $rArgs += " -InstallDir `"$installDir`"" }
+                        Start-Process powershell -Verb RunAs -ArgumentList $rArgs -Wait
+                    }
+                }
+                if (-not $NoPause -and -not $SkipEndPause) { Read-Host "Press Enter to return to menu" }
+            }
+            '4' {
+                $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
+                Install-Dx11ShaderFix -InstallDir $installDir
+                if (-not $NoPause) { Read-Host "Press Enter to return to menu" }
+            }
+            '5' {
+                $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
+                $recDxFps = (Get-FpsConfig -FpsMode 'Auto' -Hw $hw).DriverTargetFps
+                Write-Host "`n  [1] Install DXVK for DirectX 11 (x32 d3d11.dll + dxgi.dll + dxvk.conf @ ${recDxFps} FPS)"
+                Write-Host "  [2] Install DXVK for DirectX 9  (x32 d3d9.dll + dxvk.conf @ ${recDxFps} FPS)"
+                Write-Host "  [3] Remove DXVK from Binaries\Win32"
+                $dxChoice = Read-Host "Choose [1-3]"
+                if ($dxChoice -eq '1') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx11' -TargetFps $recDxFps }
+                elseif ($dxChoice -eq '2') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx9' -TargetFps $recDxFps }
+                elseif ($dxChoice -eq '3') { Remove-DxvkWrapper -InstallDir $installDir }
+                if (-not $NoPause) { Read-Host "Press Enter to return to menu" }
+            }
+            '6' {
+                $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
+                Invoke-UpkModManager -InstallDir $installDir
+                if (-not $NoPause) { Read-Host "Press Enter to return to menu" }
+            }
+            '7' {
+                Backup-ConfigFiles -DocCfgDir $docCfgDir | Out-Null
+                Write-Host "`n  [1] Fix Catwoman Quickfire Disarm Missing Keybind (UserInput.ini)"
+                Write-Host "  [2] Disable Joystick Polling (Fix Phantom Camera Spin - Mouse+KB Only)"
+                Write-Host "  [3] Re-Enable Controller / Joystick Polling (Default AllowJoystickInput=1)"
+                $inChoice = Read-Host "Choose [1-3]"
+                if ($inChoice -eq '1') { Invoke-CatwomanQuickfireFix -DocCfgDir $docCfgDir }
+                elseif ($inChoice -eq '2') { Set-JoystickInputSetting -DocCfgDir $docCfgDir -Value '0' }
+                elseif ($inChoice -eq '3') { Set-JoystickInputSetting -DocCfgDir $docCfgDir -Value '1' }
+                if (-not $NoPause) { Read-Host "Press Enter to return to menu" }
+            }
+            '8' {
+                $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
+                Write-Host "`n  [1] Open Stock BmLauncher.exe Settings Window"
+                Write-Host "  [2] Show Gameplay Softlock, Audio Crackle & Calendar Man Achievement Guide"
+                Write-Host "  [3] Repair Missing DirectX June 2010 / VC++ x86 Runtimes (from Game Setup)"
+                $tChoice = Read-Host "Choose [1-3]"
+                if ($tChoice -eq '1') {
+                    $bmL = Join-Path $installDir 'Binaries\Win32\BmLauncher.exe'
+                    if (Test-Path $bmL) { Start-Process $bmL -WorkingDirectory (Join-Path $installDir 'Binaries\Win32') }
+                    else { Write-Host "[!] BmLauncher.exe not found." -ForegroundColor Yellow }
+                } elseif ($tChoice -eq '2') {
+                    Show-GameplayBugsAndCalendarManGuide
+                } elseif ($tChoice -eq '3') {
+                    $dxSetup = Join-Path $installDir 'Setup\DxRedist\DXSetup.exe'
+                    $vcSetup = Join-Path $installDir 'Setup\VCRedist_x86.exe'
+                    if (Test-Path $dxSetup) { Write-Host "Running DirectX Redist..." -ForegroundColor Cyan; Start-Process $dxSetup -ArgumentList '/silent' -Wait }
+                    if (Test-Path $vcSetup) { Write-Host "Running VC++ x86 Redist..." -ForegroundColor Cyan; Start-Process $vcSetup -ArgumentList '/Q:A' -Wait }
+                    Write-Host "[OK] Runtime check complete." -ForegroundColor Green
+                }
+                if (-not $NoPause) { Read-Host "Press Enter to return to menu" }
+            }
+            '9' {
+                Invoke-SaveBackupManager -DocCfgDir $docCfgDir
+                if (-not $NoPause) { Read-Host "Press Enter to return to menu" }
+            }
+            'C' {
+                Invoke-CleanForPublicShare
+                if (-not $NoPause) { Read-Host "Press Enter to return to menu" }
+            }
+            '0' { exit 0 }
+            'Q' { exit 0 }
+            default { Write-Host "[!] Invalid selection. Choose [1-9, A, C, 0]." -ForegroundColor Yellow }
         }
-        '9' {
-            Invoke-SaveBackupManager -DocCfgDir $docCfgDir
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
-        }
-        'C' {
-            Invoke-CleanForPublicShare
-            if (-not $NoPause) { Read-Host "Press Enter to exit" }
-            exit 0
-        }
-        '0' { exit 0 }
+        if ($goSetup) { break }
     }
     $installDir = Select-ArkhamInstallPathInteractive -AutoDetectedPath $autoDir
 } else {
@@ -2643,7 +2748,7 @@ $steamOpt = Get-SteamLaunchOptionStatus
 
 if ($Mode -eq 'Restore') {
     Invoke-Restore -InstallDir $installDir -DocCfgDir $docCfgDir
-    if (-not $NoPause) { Read-Host "Press Enter to exit" }
+    if (-not $NoPause -and -not $SkipEndPause) { Read-Host "Press Enter to exit" }
     exit 0
 }
 
@@ -2820,8 +2925,24 @@ $targetApi = if ($useDx11) { 'dx11' } else { 'dx9' }
 if ($InstallDxvk) {
     Install-DxvkWrapper -InstallDir $installDir -ApiMode $targetApi -TargetFps $meta.FpsInfo.DriverTargetFps
 } elseif ($audit.DxvkDlls.Count -gt 0) {
-    Write-DxvkConf -Win32Dir $win32Dir -ApiMode $targetApi -TargetFps $meta.FpsInfo.DriverTargetFps
-    Write-Host "[OK] Synced existing DXVK dxvk.conf maxFrameRate=$($meta.FpsInfo.DriverTargetFps)" -ForegroundColor Green
+    $hasDx11Dxvk = ($audit.DxvkDlls -contains 'd3d11.dll' -or $audit.DxvkDlls -contains 'dxgi.dll')
+    $hasDx9Dxvk  = ($audit.DxvkDlls -contains 'd3d9.dll')
+    if (-not $useDx11 -and $hasDx11Dxvk -and -not $hasDx9Dxvk) {
+        Write-Host "[!] DX9 preset selected while DX11 DXVK DLLs ($($audit.DxvkDlls -join ', ')) are active in Binaries\Win32." -ForegroundColor Yellow
+        if ($Mode -eq 'Menu') {
+            $swapAns = Read-Host "Swap DXVK from DX11 -> DX9 (d3d9.dll)? [Y/N] (Enter = N)"
+            if ($swapAns -match '^[Yy]') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx9' -TargetFps $meta.FpsInfo.DriverTargetFps }
+        }
+    } elseif ($useDx11 -and $hasDx9Dxvk -and -not $hasDx11Dxvk) {
+        Write-Host "[!] DX11 preset selected while DX9 DXVK DLL (d3d9.dll) is active in Binaries\Win32." -ForegroundColor Yellow
+        if ($Mode -eq 'Menu') {
+            $swapAns = Read-Host "Swap DXVK from DX9 -> DX11 (d3d11.dll + dxgi.dll)? [Y/N] (Enter = N)"
+            if ($swapAns -match '^[Yy]') { Install-DxvkWrapper -InstallDir $installDir -ApiMode 'dx11' -TargetFps $meta.FpsInfo.DriverTargetFps }
+        }
+    } else {
+        Write-DxvkConf -Win32Dir $win32Dir -ApiMode $targetApi -TargetFps $meta.FpsInfo.DriverTargetFps
+        Write-Host "[OK] Synced existing DXVK dxvk.conf maxFrameRate=$($meta.FpsInfo.DriverTargetFps)" -ForegroundColor Green
+    }
 } elseif ($Mode -eq 'Menu' -and $useDx11) {
     $dxPrompt = if ($hw.PrimaryGpu -and ($hw.PrimaryGpu.IsAmd -or $hw.PrimaryGpu.IsIntelArc)) { 'Y' } else { 'N' }
     $dxAns = Read-Host "`n[Optional DXVK Vulkan Layer] Install 32-bit DXVK now for flat DX11 $($meta.FpsInfo.DriverTargetFps) FPS pacing (ReShade/Special K safe)? [Y/N] (Enter = $dxPrompt)"
@@ -2845,12 +2966,12 @@ if ($audit.StoreType -match 'Steam') {
 Write-Host "Full Report    : $ReportPath" -ForegroundColor Cyan
 
 if ($Mode -eq 'Menu') {
-    if ($hw.TdrDelaySec -lt 8 -or $hw.GameDvrEnabled -or $hw.AudioInjectorHooks.Count -gt 0 -or $hw.CfgExeState -ne 'OFF') {
+    if ($hwAfter.CfgExeState -ne 'OFF' -or $hwAfter.TdrDelaySec -lt 8 -or $hwAfter.GameDvrEnabled -or $hwAfter.AudioInjectorHooks.Count -gt 0) {
         Write-Host "`nLong-Session Windows 10/11 Stability Recommendations:" -ForegroundColor Yellow
-        if ($hw.CfgExeState -ne 'OFF') { Write-Host "  - CFG Exploit Protection still default System ON (Script #3 sets OFF atomically)" -ForegroundColor Gray }
-        if ($hw.TdrDelaySec -lt 8) { Write-Host "  - GPU TDR Timeout is $($hw.TdrDelaySec)s (recommend 10s via Script #3 for DX11 sessions)" -ForegroundColor Gray }
-        if ($hw.GameDvrEnabled) { Write-Host "  - Xbox Game Bar / GameDVR is ON (disable via Script #3 to avoid overlay clashes)" -ForegroundColor Gray }
-        if ($hw.AudioInjectorHooks.Count -gt 0) { Write-Host "  - Active Audio Hook detected: $($hw.AudioInjectorHooks -join ', ')" -ForegroundColor Gray }
+        if ($hwAfter.CfgExeState -ne 'OFF') { Write-Host "  - CFG Exploit Protection still default System ON (Script #3 sets OFF atomically)" -ForegroundColor Gray }
+        if ($hwAfter.TdrDelaySec -lt 8) { Write-Host "  - GPU TDR Timeout is $($hwAfter.TdrDelaySec)s (recommend 10s via Script #3 for DX11 sessions)" -ForegroundColor Gray }
+        if ($hwAfter.GameDvrEnabled) { Write-Host "  - Xbox Game Bar / GameDVR is ON (disable via Script #3 to avoid overlay clashes)" -ForegroundColor Gray }
+        if ($hwAfter.AudioInjectorHooks.Count -gt 0) { Write-Host "  - Active Audio Hook detected: $($hwAfter.AudioInjectorHooks -join ', ')" -ForegroundColor Gray }
     }
     $runWin = Read-Host "`nApply Windows 10/11 Stability Tweaks (CFG/ASLR Off, MPO, TDR 10s, GameDVR, Defender - Admin UAC)? [Y/N]"
     if ($runWin -match '^[Yy]') {
@@ -2858,4 +2979,4 @@ if ($Mode -eq 'Menu') {
         Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$adminScript`" -InstallDir `"$installDir`""
     }
 }
-if (-not $NoPause) { Read-Host "`nPress Enter to close" }
+if (-not $NoPause -and -not $SkipEndPause) { Read-Host "`nPress Enter to close" }

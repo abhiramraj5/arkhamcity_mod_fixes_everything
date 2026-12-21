@@ -25,7 +25,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$ScriptRoot   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptRoot   = if ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $PackageRoot  = Split-Path -Parent $ScriptRoot
 $ToolkitPath  = Join-Path $ScriptRoot 'ArkhamCityFixToolkit.ps1'
 $BackupRoot   = Join-Path $PackageRoot 'backups'
@@ -40,10 +40,54 @@ using System;
 using System.IO;
 using System.Text;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 
 public class ArkhamMdmpInspector {
     class MemChunk { public long Va; public uint Size; public uint Rva; }
     class ModInfo { public long Base; public long End; public string Name; }
+
+    public static string[] GetProcessModuleNames(int pid) {
+        var list = new List<string>();
+        IntPtr snap = CreateToolhelp32Snapshot(0x00000018, (uint)pid); // TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return list.ToArray();
+        try {
+            MODULEENTRY32W me = new MODULEENTRY32W();
+            me.dwSize = (uint)Marshal.SizeOf(typeof(MODULEENTRY32W));
+            if (Module32FirstW(snap, ref me)) {
+                do {
+                    if (!string.IsNullOrEmpty(me.szModule)) list.Add(me.szModule);
+                } while (Module32NextW(snap, ref me));
+            }
+        } finally {
+            CloseHandle(snap);
+        }
+        return list.ToArray();
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool Module32FirstW(IntPtr hSnapshot, ref MODULEENTRY32W lpme);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool Module32NextW(IntPtr hSnapshot, ref MODULEENTRY32W lpme);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    struct MODULEENTRY32W {
+        public uint dwSize;
+        public uint th32ModuleID;
+        public uint th32ProcessID;
+        public uint GlblcntUsage;
+        public uint ProccntUsage;
+        public IntPtr modBaseAddr;
+        public uint modBaseSize;
+        public IntPtr hModule;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string szModule;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExePath;
+    }
 
     public static string Inspect(string path) {
         if (!File.Exists(path)) return "ERR:NOT_FOUND";
@@ -159,13 +203,15 @@ function Write-DocBanner {
 }
 
 function ConvertTo-RedactedPublicText {
-    <# Remove Windows usernames, personal user-profile roots, and machine names cleanly before AI export. #>
+    <# Remove Windows usernames, personal user-profile/Documents roots, and machine names cleanly before AI export. #>
     param([string]$Text)
     if (-not $Text) { return '' }
     $out = $Text
     $userName = $env:USERNAME
     $compName = $env:COMPUTERNAME
     $userProf = [Environment]::GetFolderPath('UserProfile')
+    $docsDir  = [Environment]::GetFolderPath('MyDocuments')
+    if ($docsDir) { $out = $out -replace [regex]::Escape($docsDir), '<DOCUMENTS>' }
     if ($userProf) { $out = $out -replace [regex]::Escape($userProf), '<USERPROFILE>' }
     if ($userName) { $out = $out -replace "(?i)\\Users\\$([regex]::Escape($userName))\b", '\Users\<USER>' }
     if ($compName) { $out = $out -replace [regex]::Escape($compName), '<PC>' }
@@ -247,7 +293,7 @@ function Get-ArkhamLogForensics {
     if ($dmp) {
         $res.LatestDumpName = $dmp.Name
         $res.DumpTime = $dmp.LastWriteTime
-        if ($targetLog -and ($dmp.LastWriteTime -lt $targetLog.LastWriteTime.AddMinutes(-5)) -and ($res.CleanExit -eq $true)) {
+        if ($targetLog -and ($dmp.LastWriteTime -lt $targetLog.LastWriteTime.AddSeconds(-30)) -and ($res.CleanExit -eq $true)) {
             $res.DumpIsHistorical = $true
         }
         if ($null -eq $res.CleanExit -and $targetLog -and ([Math]::Abs(($dmp.LastWriteTime - $targetLog.LastWriteTime).TotalMinutes) -lt 5)) {
@@ -269,15 +315,19 @@ function Get-ArkhamLogForensics {
         }
     }
 
+    $since = (Get-Date).AddDays(-7)
     try {
-        $since = (Get-Date).AddDays(-7)
         $appEv = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
             Where-Object { $_.Id -eq 1000 -and $_.Message -match 'BatmanAC\.exe' } | Select-Object -First 5
         foreach ($ev in $appEv) {
-            $offset = if ($ev.Message -match 'Fault offset:\s*(0x[0-9a-fA-F]+)') { $Matches[1] } else { 'Unknown' }
-            $code = if ($ev.Message -match 'Exception code:\s*(0x[0-9a-fA-F]+)') { $Matches[1] } else { 'Unknown' }
+            $code = if ($ev.Properties -and $ev.Properties.Count -ge 8 -and $ev.Properties[6].Value) { "0x$($ev.Properties[6].Value)" }
+                    elseif ($ev.Message -match 'Exception code:\s*(0x[0-9a-fA-F]+)') { $Matches[1] } else { 'Unknown' }
+            $offset = if ($ev.Properties -and $ev.Properties.Count -ge 8 -and $ev.Properties[7].Value) { "0x$($ev.Properties[7].Value)" }
+                      elseif ($ev.Message -match 'Fault offset:\s*(0x[0-9a-fA-F]+)') { $Matches[1] } else { 'Unknown' }
             $res.WinCrashEvents += "$($ev.TimeCreated.ToString('yyyy-MM-dd HH:mm')): Code=$code Offset=$offset"
         }
+    } catch {}
+    try {
         $tdrEv = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since } -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'nvlddmkm|amdkmdag|Display driver.*stopped responding|LiveKernelEvent.*(141|1b8)' }
         $res.TdrKernelEvents = @($tdrEv).Count
@@ -294,13 +344,13 @@ function Get-ArkhamPcgwAdvisories {
             $cached = Get-Content $PcgwCache -Raw | ConvertFrom-Json
             if ($cached.FetchedAt -and $cached.ParsedLive -eq $true) {
                 $age = (Get-Date) - ([datetime]::Parse($cached.FetchedAt))
-                if ($age.TotalDays -lt 14) { return $cached }
+                if ($age.TotalHours -lt 24) { return $cached }
             }
         } catch {}
     }
     try {
         $u = 'https://www.pcgamingwiki.com/w/api.php?action=query&titles=Batman:%20Arkham%20City&prop=revisions&rvprop=content&rvslots=main&format=json'
-        $resp = Invoke-RestMethod -Uri $u -Headers @{ 'User-Agent' = 'ArkhamCityFixPack/1.4.1' } -TimeoutSec 10
+        $resp = Invoke-RestMethod -Uri $u -Headers @{ 'User-Agent' = 'ArkhamCityFixPack/1.4.2' } -TimeoutSec 10
         $wikitext = ''
         foreach ($prop in $resp.query.pages.PSObject.Properties) {
             $wikitext = [string]$prop.Value.revisions[0].slots.main.'*'
@@ -456,13 +506,23 @@ function Build-DeterministicDiagnosis {
         })
     }
 
-    if ($Snap.ScreenHz -eq 144 -and -not $Snap.NvDisplayActive -and [string]$Snap.MaxSmoothedFps -eq '62') {
+    if ($Snap.ScreenHz -eq 144 -and -not $Snap.NvDisplayActive -and [string]$Snap.MaxSmoothedFps -match '^(60|62)$') {
         $findings.Add([PSCustomObject]@{
             Severity = 'MEDIUM'; Rule = 'PULLDOWN_3_2_JUDDER'
             Title    = '144 Hz Non-VRR 3:2 Pulldown Judder at 60 FPS (144 / 60 = 2.4)'
             Detail   = 'On fixed/Optimus 144 Hz displays without active G-SYNC, 60 FPS alternates 2 and 3 refreshes.'
             FixKey   = 'UseCap72'
             FixText  = 'Switch to Cap72 (72 FPS = exact 2:1 divisor of 144 Hz) or enable G-SYNC via dGPU MUX / Advanced Optimus.'
+        })
+    }
+
+    if ($Snap.PSObject.Properties['CatwomanFixReady'] -and $Snap.CatwomanFixReady -eq $false) {
+        $findings.Add([PSCustomObject]@{
+            Severity = 'MEDIUM'; Rule = 'MISSING_CATWOMAN_DISARM'
+            Title    = 'Catwoman Quickfire Disarm Keybind Missing (UserInput.ini)'
+            Detail   = 'CI_QuickWhip keyboard bind is missing inside [Engine.PlayerInput] of UserInput.ini.'
+            FixKey   = 'FixCatwoman'
+            FixText  = 'Run Toolkit Menu [7] -> [1] (or Setup [1]) to restore CI_QuickWhip cleanly.'
         })
     }
 
@@ -497,17 +557,22 @@ function Build-DeterministicDiagnosis {
         })
     }
 
-    if ($Snap.FolderExtras -and $Snap.FolderExtras.Count -gt 0) {
+    $extrasList = @($Snap.FolderExtras | Where-Object { $_ -is [string] -and $_ })
+    if ($extrasList.Count -gt 0) {
         $findings.Add([PSCustomObject]@{
             Severity = 'INFO'; Rule = 'WIN32_FOLDER_EXTRAS'
             Title    = 'Non-Vanilla Mod/Wrapper Files Detected in Binaries\Win32'
-            Detail   = "Found extras: $($Snap.FolderExtras -join ', ')."
+            Detail   = "Found extras: $($extrasList -join ', ')."
             FixKey   = 'VerifyWin32Extras'
             FixText  = 'Toolkit preserves ReShade/Special K/ASI loaders; ensure only intentional mods are present.'
         })
     }
 
-    $recentHist = @($History | Select-Object -First 5)
+    $recentHist = @($History | Where-Object {
+        ($_.PSObject.Properties['PeakGpuTempC'] -and [int]$_.PeakGpuTempC -gt 0) -or
+        ($_.PSObject.Properties['LivePeakVasMB'] -and [double]$_.LivePeakVasMB -gt 0) -or
+        ($_.PSObject.Properties['LiveAffinityHex'] -and $_.LiveAffinityHex)
+    } | Select-Object -First 5)
     $hotSession = $recentHist | Where-Object { $_.PSObject.Properties['PeakGpuTempC'] -and [int]$_.PeakGpuTempC -ge 86 } | Select-Object -First 1
     if ($hotSession) {
         $findings.Add([PSCustomObject]@{
@@ -519,7 +584,9 @@ function Build-DeterministicDiagnosis {
         })
     }
     $highVasHist = $recentHist | Where-Object { $_.PSObject.Properties['LivePeakVasMB'] -and [double]$_.LivePeakVasMB -ge 2700 } | Select-Object -First 1
-    if ($highVasHist -and $Snap.AllowD3D11 -eq 'True' -and [string]$Snap.Tessellation -ne '0.000000') {
+    $tessNum = 0.0
+    [void][double]::TryParse([string]$Snap.Tessellation, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$tessNum)
+    if ($highVasHist -and $Snap.AllowD3D11 -eq 'True' -and $tessNum -gt 0) {
         $findings.Add([PSCustomObject]@{
             Severity = 'MEDIUM'; Rule = 'VAS_TREND_CEILING'
             Title    = "Live Session Peak Approached 32-Bit LAA Limit ($($highVasHist.LivePeakVasMB) MB VAS)"
@@ -557,14 +624,18 @@ function ConvertFrom-StrictAiRecommendationJson {
     } catch {
         return [PSCustomObject]@{ Valid = $false; Error = "AI response was not valid JSON."; Preset = 'Auto'; FpsMode = 'Auto'; DisablePhysX = $true; InstallDxvk = $false; RunWinTweaks = $false; Reason = '' }
     }
+    if (-not ($parsed -is [PSCustomObject]) -or (-not $parsed.PSObject.Properties['Preset'] -and -not $parsed.PSObject.Properties['FpsMode'] -and -not $parsed.PSObject.Properties['Reason'])) {
+        return [PSCustomObject]@{ Valid = $false; Error = "AI JSON lacked expected recommendation schema."; Preset = 'Auto'; FpsMode = 'Auto'; DisablePhysX = $true; InstallDxvk = $false; RunWinTweaks = $false; Reason = '' }
+    }
 
     $preset = if ($parsed.Preset -and ($allowedPresets -contains [string]$parsed.Preset)) { [string]$parsed.Preset } else { 'Auto' }
     $fps = if ($parsed.FpsMode -and ($allowedFps -contains [string]$parsed.FpsMode)) { [string]$parsed.FpsMode } else { 'Auto' }
     # Safety lock: AI cannot recommend hardware PhysX ON (must keep PhysX=0)
     $disablePhysX = $true
-    $wantDxvk = [bool]($parsed.InstallDxvk -eq $true)
-    $wantWin = [bool]($parsed.RunWinTweaks -eq $true)
+    $wantDxvk = ($parsed.InstallDxvk -eq $true -or ([string]$parsed.InstallDxvk -match '^(?i)true$'))
+    $wantWin = ($parsed.RunWinTweaks -eq $true -or ([string]$parsed.RunWinTweaks -match '^(?i)true$'))
     $reason = if ($parsed.Reason) { ([string]$parsed.Reason).Trim() } else { 'Validated safe profile.' }
+    if ($reason.Length -gt 350) { $reason = $reason.Substring(0, 350) }
 
     return [PSCustomObject]@{
         Valid         = $true
@@ -582,9 +653,17 @@ function Save-SessionHistoryEntry {
     param($Snap, $Forensics, $LiveTelemetry = $null)
     New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
     $hist = @(Get-SessionHistoryRecords)
+    $presetHint = "$(if ($Snap.AllowD3D11 -eq 'True') { 'DX11' } else { 'DX9' })_Pool$($Snap.PoolSize)_PhysX$($Snap.PhysXLevel)"
+    if (-not $LiveTelemetry -and $hist.Count -gt 0) {
+        $top = $hist[0]
+        if ($top.PresetHint -eq $presetHint -and [string]$top.MaxFps -eq [string]$Snap.MaxSmoothedFps -and [string]$top.DumpCode -eq [string]$Forensics.DumpCode -and [double]$top.LivePeakVasMB -eq 0 -and [int]$top.PeakGpuTempC -eq 0) {
+            return $hist
+        }
+    }
+    [string[]]$hookArr = if ($LiveTelemetry -and $LiveTelemetry.HooksLoaded) { @($LiveTelemetry.HooksLoaded | Where-Object { $_ -is [string] -and $_ }) } else { @() }
     $entry = [ordered]@{
         RecordedAt      = (Get-Date -Format 's')
-        PresetHint      = "$(if ($Snap.AllowD3D11 -eq 'True') { 'DX11' } else { 'DX9' })_Pool$($Snap.PoolSize)_PhysX$($Snap.PhysXLevel)"
+        PresetHint      = $presetHint
         MaxFps          = [string]$Snap.MaxSmoothedFps
         DurationMin     = if ($LiveTelemetry -and $LiveTelemetry.WatchMin -gt 0) { $LiveTelemetry.WatchMin } else { $Forensics.DurationMin }
         CleanExit       = $Forensics.CleanExit
@@ -595,11 +674,14 @@ function Save-SessionHistoryEntry {
         PeakGpuTempC    = if ($LiveTelemetry) { $LiveTelemetry.PeakGpuTempC } else { 0 }
         PeakGpuVramMB   = if ($LiveTelemetry) { $LiveTelemetry.PeakGpuVramMB } else { 0 }
         LiveAffinityHex = if ($LiveTelemetry) { $LiveTelemetry.AffinityHex } else { '' }
-        LiveHooks       = if ($LiveTelemetry) { @($LiveTelemetry.HooksLoaded) } else { @() }
+        LiveHooks       = $hookArr
         DumpCode        = $Forensics.DumpCode
         DumpFaultMod    = $Forensics.DumpFaultMod
     }
-    $hist = @($entry) + @($hist | Select-Object -First 29)
+    $combined = @($entry) + @($hist)
+    $watchKeep = @($combined | Where-Object { ([double]$_.LivePeakVasMB -gt 0) -or ([int]$_.PeakGpuTempC -gt 0) -or $_.LiveAffinityHex } | Select-Object -First 15)
+    $idleKeep  = @($combined | Where-Object { ([double]$_.LivePeakVasMB -eq 0) -and ([int]$_.PeakGpuTempC -eq 0) -and (-not $_.LiveAffinityHex) } | Select-Object -First 15)
+    $hist = @($watchKeep + $idleKeep | Sort-Object RecordedAt -Descending)
     $hist | ConvertTo-Json -Depth 4 | Set-Content -Path $HistoryPath -Encoding UTF8
     return $hist
 }
@@ -659,7 +741,7 @@ function Invoke-OllamaPreLaunchAdvisor {
             $body = @{
                 model      = $pick
                 stream     = $false
-                keep_alive = '0s'
+                keep_alive = 0
                 messages   = @(
                     @{ role = 'system'; content = 'You analyze Batman Arkham City GOTY diagnostics and output strictly valid JSON only.' },
                     @{ role = 'user'; content = $PromptText }
@@ -668,6 +750,8 @@ function Invoke-OllamaPreLaunchAdvisor {
             $chatResp = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/chat' -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 60
             $res.RawReply = [string]$chatResp.message.content
             $res.Validated = ConvertFrom-StrictAiRecommendationJson -RawText $res.RawReply
+        } catch {
+            $res.Error = "Ollama model '$pick' inference failed: $($_.Exception.Message)"
         } finally {
             # Explicitly unload SLM weights from GPU VRAM before game launch (0 MB VRAM overhead)
             try {
@@ -684,7 +768,8 @@ function Invoke-OllamaPreLaunchAdvisor {
 
 function Apply-ValidatedRecommendationInteractive {
     param($Rec, $Snap)
-    $tkArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ToolkitPath, '-Mode', 'Preset', '-Preset', $Rec.Preset, '-FpsMode', $Rec.FpsMode, '-LockReadOnly', '-NoPause')
+    $tkArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ToolkitPath, '-Mode', 'Preset', '-Preset', $Rec.Preset, '-FpsMode', $Rec.FpsMode, '-NoPause')
+    if (-not ($Snap.PSObject.Properties['HasOverhaulMod'] -and $Snap.HasOverhaulMod)) { $tkArgs += '-LockReadOnly' }
     if ($Snap.Sm5Status -match 'Stock') { $tkArgs += '-InstallShaderFix' }
     if ($Rec.InstallDxvk) { $tkArgs += '-InstallDxvk' }
     if ($GamePath) { $tkArgs += @('-GamePath', $GamePath) }
@@ -706,7 +791,7 @@ function Invoke-DoctorReport {
     $for = Get-ArkhamLogForensics
     $pcgw = Get-ArkhamPcgwAdvisories -ForceRefresh:$AllowPcgwOnline
     $hist = if ($LiveTelemetry) { Save-SessionHistoryEntry -Snap $snap -Forensics $for -LiveTelemetry $LiveTelemetry } else { @(Get-SessionHistoryRecords) }
-    $findings = Build-DeterministicDiagnosis -Snap $snap -Forensics $for -History $hist
+    $findings = @(Build-DeterministicDiagnosis -Snap $snap -Forensics $for -History $hist)
     if (-not $LiveTelemetry) { Save-SessionHistoryEntry -Snap $snap -Forensics $for | Out-Null }
     Export-SanitizedAiPrompt -Snap $snap -Forensics $for -Findings $findings -Pcgw $pcgw | Out-Null
 
@@ -714,15 +799,20 @@ function Invoke-DoctorReport {
     $lines.Add("SYSTEM SNAPSHOT : $($snap.GpuName) ($($snap.GpuVramGB) GB) | $($snap.CpuName) ($($snap.CpuCores)C/$($snap.CpuThreads)T) | $($snap.PowerState) | Drive=$($snap.InstallDrive)")
     $lines.Add("DISPLAY & SYNC  : $($snap.ScreenRes) @ $($snap.ScreenHz)Hz (Modes: $($snap.SupportedHz -join '/')) | VRR=$($snap.VrrSupported) ($($snap.VrrRange)) | NvDirect=$($snap.NvDisplayActive)")
     $lines.Add("ACTIVE ENGINE   : AllowD3D11=$($snap.AllowD3D11) | PoolSize=$($snap.PoolSize) | Tessellation=$($snap.Tessellation) | PhysX=$($snap.PhysXLevel) | MaxFPS=$($snap.MaxSmoothedFps) | SM5=$($snap.Sm5Status)")
-    if ($snap.FolderExtras -and $snap.FolderExtras.Count -gt 0) {
-        $lines.Add("WIN32 EXTRAS    : $($snap.FolderExtras -join ', ')")
+    $extrasList = @($snap.FolderExtras | Where-Object { $_ -is [string] -and $_ })
+    if ($extrasList.Count -gt 0) {
+        $lines.Add("WIN32 EXTRAS    : $($extrasList -join ', ')")
     }
     $lines.Add("LAST LOG        : $($for.LatestLogName) | Duration=$($for.DurationMin) min | CleanExit=$($for.CleanExit) | PeakVAS=$($for.MaxVirtualMB) MB | PeakPhys=$($for.MaxPhysicalMB) MB | TDRs=$($for.TdrKernelEvents)")
     if ($LiveTelemetry) {
         $lines.Add("LIVE TELEMETRY  : Watch=$($LiveTelemetry.WatchMin) min | ProcessVAS=$($LiveTelemetry.PeakVasMB) MB | RAM=$($LiveTelemetry.PeakRamMB) MB | GpuTemp=$($LiveTelemetry.PeakGpuTempC)C | GpuVRAM=$($LiveTelemetry.PeakGpuVramMB) MB | Affinity=0x$($LiveTelemetry.AffinityHex)")
     }
     if ($for.LatestDumpName) {
-        $lines.Add("LAST MINIDUMP   : $($for.LatestDumpName) -> Code=$($for.DumpCode) Fault=$($for.DumpFaultMod) BadPtr=$($for.DumpBadPtr) Markers=[$($for.DumpMarkers -join '; ')]")
+        if ($for.DumpSummary -match '^ERR:') {
+            $lines.Add("LAST MINIDUMP   : $($for.LatestDumpName) -> $($for.DumpSummary)")
+        } else {
+            $lines.Add("LAST MINIDUMP   : $($for.LatestDumpName) -> Code=$($for.DumpCode) Fault=$($for.DumpFaultMod) BadPtr=$($for.DumpBadPtr) Markers=[$($for.DumpMarkers -join '; ')]")
+        }
     } else {
         $lines.Add("LAST MINIDUMP   : None found cleanly.")
     }
@@ -761,8 +851,14 @@ function Watch-ArkhamSession {
         Write-Host "[i] BatmanAC.exe (PID $($existing.Id)) is already running - attaching zero-injection telemetry watcher..." -ForegroundColor Cyan
         $started = $true
     } else {
-        Write-Host "Launching Batman: Arkham City GOTY via Steam..." -ForegroundColor Cyan
-        Start-Process "steam://rungameid/200260"
+        $directExe = if ($GamePath) { Join-Path $GamePath 'Binaries\Win32\BatmanAC.exe' } else { '' }
+        if ($snapBefore.StoreType -notmatch 'Steam' -and $directExe -and (Test-Path $directExe)) {
+            Write-Host "Launching Batman: Arkham City GOTY ($($snapBefore.StoreType)) directly..." -ForegroundColor Cyan
+            Start-Process -FilePath $directExe -ArgumentList '-nolauncher' -WorkingDirectory (Split-Path -Parent $directExe)
+        } else {
+            Write-Host "Launching Batman: Arkham City GOTY via Steam..." -ForegroundColor Cyan
+            Start-Process "steam://rungameid/200260"
+        }
         for ($w = 0; $w -lt 24; $w++) {
             Start-Sleep -Seconds 2
             if (Get-Process BatmanAC -ErrorAction SilentlyContinue) { $started = $true; break }
@@ -790,12 +886,14 @@ function Watch-ArkhamSession {
                 if (-not $affHex) {
                     try { $affHex = [Convert]::ToString([int64]$proc.ProcessorAffinity, 16).ToUpper() } catch {}
                 }
-                if (-not $sampledMods -and ((Get-Date) - $watchStart).TotalSeconds -ge 15) {
+                if (-not $sampledMods -and (((Get-Date) - $watchStart).TotalSeconds -ge 10 -or $existing)) {
                     $sampledMods = $true
                     try {
-                        foreach ($mod in $proc.Modules) {
-                            if ($mod.ModuleName -match 'nvcamera32|nvspcap|nahimic|a-volute|rtss|gameoverlayrenderer|d3d11|dxgi|reshade|specialk') {
-                                $hooksSet.Add($mod.ModuleName) | Out-Null
+                        if (-not ('ArkhamMdmpInspector' -as [type])) { Add-Type -TypeDefinition $MdmpInspectorSource -ErrorAction SilentlyContinue | Out-Null }
+                        $mNames = if ('ArkhamMdmpInspector' -as [type]) { [ArkhamMdmpInspector]::GetProcessModuleNames($proc.Id) } else { @($proc.Modules | ForEach-Object { $_.ModuleName }) }
+                        foreach ($mName in $mNames) {
+                            if ($mName -match 'nvcamera32|nvspcap|nahimic|a-volute|sonicstudio|rtss|gameoverlayrenderer|d3d11|d3d9|dxgi|reshade|specialk') {
+                                $hooksSet.Add($mName) | Out-Null
                             }
                         }
                     } catch {}
@@ -803,7 +901,7 @@ function Watch-ArkhamSession {
                 if ($hasNvSmi) {
                     try {
                         $smiLine = & nvidia-smi.exe --query-gpu=temperature.gpu,memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1
-                        if ($smiLine -match '^(\d+)\s*,\s*(\d+)') {
+                        if ($smiLine -and $smiLine.Trim() -match '^(\d+)\s*,\s*(\d+)') {
                             $gt = [int]$Matches[1]; $gm = [int]$Matches[2]
                             if ($gt -gt $peakGpuTemp) { $peakGpuTemp = $gt }
                             if ($gm -gt $peakGpuVram) { $peakGpuVram = $gm }
@@ -817,6 +915,8 @@ function Watch-ArkhamSession {
     }
 
     $watchMin = [Math]::Round(((Get-Date) - $watchStart).TotalMinutes, 1)
+    [string[]]$hooksArr = @()
+    foreach ($hk in $hooksSet) { $hooksArr += [string]$hk }
     $liveTel = [PSCustomObject]@{
         WatchMin      = $watchMin
         PeakVasMB     = $peakVasMB
@@ -824,7 +924,7 @@ function Watch-ArkhamSession {
         PeakGpuTempC  = $peakGpuTemp
         PeakGpuVramMB = $peakGpuVram
         AffinityHex   = $affHex
-        HooksLoaded   = @($hooksSet)
+        HooksLoaded   = $hooksArr
     }
 
     $res = Invoke-DoctorReport -LiveTelemetry $liveTel
@@ -870,12 +970,12 @@ if ($Mode -eq 'Watch') {
     exit 0
 }
 
-if ($Mode -eq 'AiConsult') {
+function Invoke-AiConsultFlow {
     $ctx = Invoke-DoctorReport -AllowPcgwOnline:$FetchPcgw
     $promptTxt = Get-Content $PromptOut -Raw
     Write-DocBanner "Optional Pre-Launch AI Doctor (Offline Ollama / Cloud Prompt)"
     $ai = Invoke-OllamaPreLaunchAdvisor -PromptText $promptTxt
-    if ($ai.Available) {
+    if ($ai.Available -and -not $ai.Error) {
         Write-Host "[OK] Local Ollama ($($ai.ModelUsed)) consulted & unloaded from VRAM (Unloaded=$($ai.Unloaded))." -ForegroundColor Green
         if ($ai.Validated -and $ai.Validated.Valid) {
             Write-Host "Validated Suggestion -> Preset=$($ai.Validated.Preset) | FpsMode=$($ai.Validated.FpsMode) | PhysX=Off | DXVK=$($ai.Validated.InstallDxvk) | WinTweaks=$($ai.Validated.RunWinTweaks)" -ForegroundColor Cyan
@@ -888,7 +988,7 @@ if ($Mode -eq 'AiConsult') {
             Write-Host "[!] Offline AI output rejected by strict JSON safety gate ($($ai.Validated.Error)); deterministic rules above remain active." -ForegroundColor Yellow
         }
     } else {
-        Write-Host "[i] $($ai.Error)" -ForegroundColor Yellow
+        if ($ai.Error) { Write-Host "[i] $($ai.Error)" -ForegroundColor Yellow }
         Write-Host "  1. Offline Option: Install Ollama + 'ollama pull phi4-mini' (~2.5-3.5 GB VRAM pre-launch only, auto-unloaded before game launch)." -ForegroundColor Gray
         Write-Host "  2. Instant Zero-Install Option: Your privacy-redacted diagnostic prompt is saved here:" -ForegroundColor Cyan
         Write-Host "     $PromptOut" -ForegroundColor White
@@ -897,31 +997,47 @@ if ($Mode -eq 'AiConsult') {
             Write-Host "  [OK] Copied redacted prompt to your Windows Clipboard (paste directly into Gemini / ChatGPT / Claude)!" -ForegroundColor Green
         }
     }
+}
+
+if ($Mode -eq 'AiConsult') {
+    Invoke-AiConsultFlow
     if (-not $NoPause) { Read-Host "`nPress Enter to close" }
     exit 0
 }
 
 # Interactive Doctor Menu
-Write-DocBanner "Arkham City Crash Doctor, Session Watcher & AI Companion (v1.4.0)"
-Write-Host "  [1] Run Full Forensics Scan Now (Minidump + Launch.log + Events + Hardware + Battery + SSD)" -ForegroundColor White
-Write-Host "  [2] Run Forensics + Fetch Live PCGamingWiki Batman: Arkham City Advisories"
-Write-Host "  [3] Launch Game & Watch Session (0 MB VRAM Watcher -> Auto-Analyze on Exit)"
-Write-Host "  [4] Consult Optional Pre-Launch AI Doctor (Offline Ollama + Unload OR Cloud Prompt Clipboard)"
-Write-Host "  [5] View Session History (backups\session_history.json)"
-Write-Host "  [0] Back"
-$pick = Read-Host "`nSelect [1-5, 0]"
-switch ($pick) {
-    '1' { Invoke-DoctorReport | Out-Null }
-    '2' { Invoke-DoctorReport -AllowPcgwOnline | Out-Null }
-    '3' { Watch-ArkhamSession }
-    '4' {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Mode AiConsult -GamePath $GamePath
-        exit $LASTEXITCODE
+while ($true) {
+    Write-DocBanner "Arkham City Crash Doctor, Session Watcher & AI Companion (v1.4.2)"
+    Write-Host "  [1] Run Full Forensics Scan Now (Minidump + Launch.log + Events + Hardware + Battery + SSD)" -ForegroundColor White
+    Write-Host "  [2] Run Forensics + Fetch Live PCGamingWiki Batman: Arkham City Advisories"
+    Write-Host "  [3] Launch Game & Watch Session (0 MB VRAM Watcher -> Auto-Analyze on Exit)"
+    Write-Host "  [4] Consult Optional Pre-Launch AI Doctor (Offline Ollama + Unload OR Cloud Prompt Clipboard)"
+    Write-Host "  [5] View Session History (backups\session_history.json)"
+    Write-Host "  [0] Back"
+    $pick = (Read-Host "`nSelect [1-5, 0]").Trim()
+    switch ($pick) {
+        '1' { Invoke-DoctorReport | Out-Null }
+        '2' { Invoke-DoctorReport -AllowPcgwOnline | Out-Null }
+        '3' { Watch-ArkhamSession }
+        '4' { Invoke-AiConsultFlow }
+        '5' {
+            $recs = @(Get-SessionHistoryRecords)
+            if ($recs.Count -gt 0) {
+                Write-Host "`n--- Session Telemetry & Forensics History ($($recs.Count) records) ---" -ForegroundColor Cyan
+                foreach ($r in $recs) {
+                    $isWatch = (([double]$r.LivePeakVasMB -gt 0) -or ([int]$r.PeakGpuTempC -gt 0) -or $r.LiveAffinityHex)
+                    $modeTag = if ($isWatch) { 'WATCH' } else { 'AUDIT' }
+                    $vasVal = if ($isWatch) { "$($r.LivePeakVasMB) MB" } else { "$($r.MaxVirtualMB) MB" }
+                    $tVal = if ([int]$r.PeakGpuTempC -gt 0) { "$($r.PeakGpuTempC)C" } else { '-' }
+                    $affVal = if ($r.LiveAffinityHex) { "0x$($r.LiveAffinityHex)" } else { '-' }
+                    Write-Host ("  [{0}] {1} | {2} | MaxFPS={3} | {4}m | Clean={5} | VAS={6} | Temp={7} | Aff={8}" -f $modeTag, $r.RecordedAt, $r.PresetHint, $r.MaxFps, $r.DurationMin, $r.CleanExit, $vasVal, $tVal, $affVal) -ForegroundColor White
+                }
+            } else {
+                Write-Host "[i] No session history logged yet. Run [1] or [3] first." -ForegroundColor Gray
+            }
+        }
+        '0' { exit 0 }
+        default { Write-Host "[!] Invalid selection." -ForegroundColor Yellow }
     }
-    '5' {
-        if (Test-Path $HistoryPath) { Get-Content $HistoryPath }
-        else { Write-Host "[i] No session history logged yet. Run [1] or [3] first." -ForegroundColor Gray }
-    }
-    default { exit 0 }
+    if (-not $NoPause) { Read-Host "`nPress Enter to continue" }
 }
-if (-not $NoPause) { Read-Host "`nPress Enter to close" }

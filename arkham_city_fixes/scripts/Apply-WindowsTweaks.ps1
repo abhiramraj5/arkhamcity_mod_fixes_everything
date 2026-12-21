@@ -15,7 +15,8 @@ param(
     [string]$InstallDir = '',
     [switch]$Restore,
     [switch]$AutoApplyAll,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [switch]$SkipEndPause
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,12 +26,33 @@ $BackupFile = Join-Path $PackageRoot 'backups\windows_tweaks_backup.json'
 
 function Find-ArkhamDir {
     param([string]$Preferred)
-    if ($Preferred -and (Test-Path (Join-Path $Preferred 'Binaries\Win32\BatmanAC.exe'))) { return $Preferred }
-    foreach ($cand in @(
-        'C:\Program Files (x86)\Steam\steamapps\common\Batman Arkham City GOTY',
-        'C:\Program Files\Epic Games\BatmanArkhamCity',
-        'C:\GOG Games\Batman Arkham City GOTY'
-    )) {
+    if ($Preferred -and (Test-Path (Join-Path $Preferred 'Binaries\Win32\BatmanAC.exe'))) { return (Resolve-Path $Preferred).Path }
+    $cands = New-Object System.Collections.Generic.List[string]
+    try {
+        $steamPath = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
+        if ($steamPath) {
+            $steamPath = $steamPath -replace '/', '\'
+            $cands.Add((Join-Path $steamPath 'steamapps\common\Batman Arkham City GOTY'))
+            foreach ($vdf in @((Join-Path $steamPath 'steamapps\libraryfolders.vdf'), (Join-Path $steamPath 'config\libraryfolders.vdf'))) {
+                if (Test-Path $vdf) {
+                    foreach ($line in (Get-Content $vdf -ErrorAction SilentlyContinue)) {
+                        if ($line -match '"path"\s+"([^"]+)"') {
+                            $lib = $Matches[1] -replace '\\\\', '\'
+                            $cands.Add((Join-Path $lib 'steamapps\common\Batman Arkham City GOTY'))
+                        }
+                    }
+                }
+            }
+        }
+    } catch {}
+    foreach ($d in (Get-PSDrive -PSProvider FileSystem | Select-Object -ExpandProperty Root)) {
+        $cands.Add((Join-Path $d 'Program Files (x86)\Steam\steamapps\common\Batman Arkham City GOTY'))
+        $cands.Add((Join-Path $d 'SteamLibrary\steamapps\common\Batman Arkham City GOTY'))
+        $cands.Add((Join-Path $d 'Program Files\Epic Games\BatmanArkhamCity'))
+        $cands.Add((Join-Path $d 'GOG Games\Batman Arkham City GOTY'))
+        $cands.Add((Join-Path $d 'Games\Batman Arkham City GOTY'))
+    }
+    foreach ($cand in ($cands | Select-Object -Unique)) {
         if (Test-Path (Join-Path $cand 'Binaries\Win32\BatmanAC.exe')) { return $cand }
     }
     return ''
@@ -44,7 +66,8 @@ if (-not $isAdmin) {
     if ($Restore) { $argList += " -Restore" }
     if ($AutoApplyAll) { $argList += " -AutoApplyAll" }
     if ($NoPause) { $argList += " -NoPause" }
-    Start-Process powershell -Verb RunAs -ArgumentList $argList
+    if ($SkipEndPause) { $argList += " -SkipEndPause" }
+    Start-Process powershell -Verb RunAs -ArgumentList $argList -Wait
     exit 0
 }
 
@@ -70,18 +93,30 @@ if ($Restore) {
     if (Test-Path $BackupFile) {
         try { $bak = Get-Content $BackupFile -Raw | ConvertFrom-Json } catch {}
     }
-    if ($InstallDir) {
+    $restoreDefTarget = if ($bak -and $bak.PSObject.Properties['DefenderPath'] -and $bak.DefenderPath) { [string]$bak.DefenderPath } else { $InstallDir }
+    $shouldRemoveDef = if ($bak -and $bak.PSObject.Properties['DefenderModified']) { [bool]$bak.DefenderModified } else { [bool]($null -eq $bak -and $restoreDefTarget) }
+    if ($shouldRemoveDef -and $restoreDefTarget) {
         try {
             $excl = (Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath
-            if ($excl -contains $InstallDir) {
-                Remove-MpPreference -ExclusionPath $InstallDir -ErrorAction SilentlyContinue
+            if ($excl -contains $restoreDefTarget) {
+                Remove-MpPreference -ExclusionPath $restoreDefTarget -ErrorAction SilentlyContinue
                 Write-Host "[OK] Removed Windows Defender exclusion for game folder." -ForegroundColor Green
             }
         } catch {}
     }
     if (Test-Path $dwmPath) {
         $existingMpo = (Get-ItemProperty -Path $dwmPath -Name OverlayTestMode -ErrorAction SilentlyContinue).OverlayTestMode
-        if ($null -ne $existingMpo -and ($null -eq $bak -or $null -eq $bak.PrevOverlayTestMode)) {
+        if ($bak -and $bak.PSObject.Properties['MpoModified']) {
+            if ($bak.MpoModified) {
+                if ($null -ne $bak.PrevOverlayTestMode) {
+                    Set-ItemProperty -Path $dwmPath -Name OverlayTestMode -Value ([int]$bak.PrevOverlayTestMode) -ErrorAction SilentlyContinue
+                    Write-Host "[OK] Restored previous OverlayTestMode=$($bak.PrevOverlayTestMode) (reboot to apply)." -ForegroundColor Green
+                } elseif ($null -ne $existingMpo) {
+                    Remove-ItemProperty -Path $dwmPath -Name OverlayTestMode -ErrorAction SilentlyContinue
+                    Write-Host "[OK] Removed OverlayTestMode (Windows MPO restored to default; reboot to apply)." -ForegroundColor Green
+                }
+            }
+        } elseif ($null -ne $existingMpo -and ($null -eq $bak -or $null -eq $bak.PrevOverlayTestMode)) {
             Remove-ItemProperty -Path $dwmPath -Name OverlayTestMode -ErrorAction SilentlyContinue
             Write-Host "[OK] Removed OverlayTestMode (Windows MPO restored to default; reboot to apply)." -ForegroundColor Green
         }
@@ -96,12 +131,20 @@ if ($Restore) {
         }
         if ($bak.DvrModified) {
             if ($null -ne $bak.PrevGameDvrEnabled) { Set-ItemProperty -Path $gcsPath -Name GameDVR_Enabled -Value ([int]$bak.PrevGameDvrEnabled) -ErrorAction SilentlyContinue }
+            else { Remove-ItemProperty -Path $gcsPath -Name GameDVR_Enabled -ErrorAction SilentlyContinue }
             if ($null -ne $bak.PrevAppCaptureEnabled) { Set-ItemProperty -Path $dvrPath -Name AppCaptureEnabled -Value ([int]$bak.PrevAppCaptureEnabled) -ErrorAction SilentlyContinue }
+            else { Remove-ItemProperty -Path $dvrPath -Name AppCaptureEnabled -ErrorAction SilentlyContinue }
             Write-Host "[OK] Restored previous Xbox Game Bar / GameDVR settings." -ForegroundColor Green
+        }
+        if ($bak.PSObject.Properties['PausedServices'] -and $bak.PausedServices) {
+            foreach ($svcName in @($bak.PausedServices)) {
+                try { Start-Service -Name $svcName -ErrorAction SilentlyContinue } catch {}
+            }
+            Write-Host "[OK] Restored previously paused audio service(s)." -ForegroundColor Green
         }
         Remove-Item $BackupFile -Force -ErrorAction SilentlyContinue
     }
-    if (-not $NoPause) { Read-Host "Press Enter to close" }
+    if (-not $NoPause -and -not $SkipEndPause) { Read-Host "Press Enter to close" }
     exit 0
 }
 
@@ -110,14 +153,22 @@ Write-Host "  Batman: Arkham City GOTY - Windows 10/11 Stability Tweaks (Admin)"
 Write-Host "==================================================================" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BackupFile) | Out-Null
-$bakState = @{
-    PrevOverlayTestMode   = (Get-ItemProperty -Path $dwmPath -Name OverlayTestMode -ErrorAction SilentlyContinue).OverlayTestMode
-    PrevTdrDelay          = (Get-ItemProperty -Path $gfxPath -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
-    PrevTdrDdiDelay       = (Get-ItemProperty -Path $gfxPath -Name TdrDdiDelay -ErrorAction SilentlyContinue).TdrDdiDelay
-    PrevGameDvrEnabled    = (Get-ItemProperty -Path $gcsPath -Name GameDVR_Enabled -ErrorAction SilentlyContinue).GameDVR_Enabled
-    PrevAppCaptureEnabled = (Get-ItemProperty -Path $dvrPath -Name AppCaptureEnabled -ErrorAction SilentlyContinue).AppCaptureEnabled
-    TdrModified           = $false
-    DvrModified           = $false
+$existingBak = $null
+if (Test-Path $BackupFile) {
+    try { $existingBak = Get-Content $BackupFile -Raw | ConvertFrom-Json } catch {}
+}
+$bakState = [ordered]@{
+    PrevOverlayTestMode   = if ($existingBak) { $existingBak.PrevOverlayTestMode } else { (Get-ItemProperty -Path $dwmPath -Name OverlayTestMode -ErrorAction SilentlyContinue).OverlayTestMode }
+    PrevTdrDelay          = if ($existingBak) { $existingBak.PrevTdrDelay } else { (Get-ItemProperty -Path $gfxPath -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay }
+    PrevTdrDdiDelay       = if ($existingBak) { $existingBak.PrevTdrDdiDelay } else { (Get-ItemProperty -Path $gfxPath -Name TdrDdiDelay -ErrorAction SilentlyContinue).TdrDdiDelay }
+    PrevGameDvrEnabled    = if ($existingBak) { $existingBak.PrevGameDvrEnabled } else { (Get-ItemProperty -Path $gcsPath -Name GameDVR_Enabled -ErrorAction SilentlyContinue).GameDVR_Enabled }
+    PrevAppCaptureEnabled = if ($existingBak) { $existingBak.PrevAppCaptureEnabled } else { (Get-ItemProperty -Path $dvrPath -Name AppCaptureEnabled -ErrorAction SilentlyContinue).AppCaptureEnabled }
+    MpoModified           = if ($existingBak -and $existingBak.PSObject.Properties['MpoModified']) { [bool]$existingBak.MpoModified } else { $false }
+    TdrModified           = if ($existingBak) { [bool]$existingBak.TdrModified } else { $false }
+    DvrModified           = if ($existingBak) { [bool]$existingBak.DvrModified } else { $false }
+    DefenderModified      = if ($existingBak -and $existingBak.PSObject.Properties['DefenderModified']) { [bool]$existingBak.DefenderModified } else { $false }
+    DefenderPath          = if ($existingBak -and $existingBak.PSObject.Properties['DefenderPath'] -and $existingBak.DefenderPath) { [string]$existingBak.DefenderPath } else { '' }
+    PausedServices        = if ($existingBak -and $existingBak.PSObject.Properties['PausedServices'] -and $existingBak.PausedServices) { @($existingBak.PausedServices) } else { @() }
 }
 
 # 1. Disable CFG and ForceRelocateImages strictly for Arkham City executables (single atomic call)
@@ -135,7 +186,7 @@ if ($hasSetMit) {
 }
 
 # 2. Optional Windows MPO disable (OverlayTestMode = 5)
-$currentMpo = $bakState.PrevOverlayTestMode
+$currentMpo = (Get-ItemProperty -Path $dwmPath -Name OverlayTestMode -ErrorAction SilentlyContinue).OverlayTestMode
 if ($currentMpo -eq 5) {
     Write-Host "[OK] Windows MPO is already disabled (OverlayTestMode = 5)." -ForegroundColor Green
 } else {
@@ -149,13 +200,15 @@ if ($currentMpo -eq 5) {
     if ($applyMpo) {
         if (-not (Test-Path $dwmPath)) { New-Item -Path $dwmPath -Force | Out-Null }
         New-ItemProperty -Path $dwmPath -Name OverlayTestMode -Value 5 -PropertyType DWord -Force | Out-Null
+        $bakState.MpoModified = $true
         Write-Host "[OK] Set HKLM:\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode = 5." -ForegroundColor Green
     } else { Write-Host "[Skipped] Windows MPO left at default." -ForegroundColor Gray }
 }
 
 # 3. Optional GPU TDR Timeout Guard (TdrDelay = 10s)
-if ($bakState.PrevTdrDelay -ge 10) {
-    Write-Host "[OK] GPU TDR Timeout already >= 10s (TdrDelay=$($bakState.PrevTdrDelay))." -ForegroundColor Green
+$currentTdr = (Get-ItemProperty -Path $gfxPath -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+if ($null -ne $currentTdr -and [int]$currentTdr -ge 10) {
+    Write-Host "[OK] GPU TDR Timeout already >= 10s (TdrDelay=$currentTdr)." -ForegroundColor Green
 } else {
     $applyTdr = $AutoApplyAll
     if (-not $AutoApplyAll) {
@@ -174,7 +227,9 @@ if ($bakState.PrevTdrDelay -ge 10) {
 }
 
 # 4. Optional Xbox Game Bar / GameDVR Capture Disable
-if ($bakState.PrevGameDvrEnabled -eq 0 -and $bakState.PrevAppCaptureEnabled -eq 0) {
+$curG1 = (Get-ItemProperty -Path $gcsPath -Name GameDVR_Enabled -ErrorAction SilentlyContinue).GameDVR_Enabled
+$curG2 = (Get-ItemProperty -Path $dvrPath -Name AppCaptureEnabled -ErrorAction SilentlyContinue).AppCaptureEnabled
+if ($curG1 -eq 0 -and $curG2 -eq 0) {
     Write-Host "[OK] Xbox Game Bar / GameDVR capture is already OFF." -ForegroundColor Green
 } else {
     $applyDvr = $AutoApplyAll
@@ -206,6 +261,8 @@ if ($InstallDir) {
             }
             if ($applyDef) {
                 Add-MpPreference -ExclusionPath $InstallDir -ErrorAction Stop
+                $bakState.DefenderModified = $true
+                $bakState.DefenderPath = $InstallDir
                 Write-Host "[OK] Added Windows Defender exclusion for Arkham City folder." -ForegroundColor Green
             }
         }
@@ -225,16 +282,20 @@ try {
             $stopAudio = ($ans -notmatch '^[Nn]')
         }
         if ($stopAudio) {
-            foreach ($sv in $runningHooks) { Stop-Service -Name $sv.Name -Force -ErrorAction SilentlyContinue }
+            $stoppedList = New-Object System.Collections.Generic.List[string]
+            foreach ($svName in @($bakState.PausedServices)) { if ($svName -and -not $stoppedList.Contains($svName)) { $stoppedList.Add($svName) } }
+            foreach ($sv in $runningHooks) {
+                Stop-Service -Name $sv.Name -Force -ErrorAction SilentlyContinue
+                if (-not $stoppedList.Contains($sv.Name)) { $stoppedList.Add($sv.Name) }
+            }
+            $bakState.PausedServices = [string[]]@($stoppedList)
             Write-Host "[OK] Paused OEM audio hook service(s) safely." -ForegroundColor Green
         }
     }
 } catch {}
 
-if (-not (Test-Path $BackupFile)) {
-    $bakState | ConvertTo-Json | Set-Content -LiteralPath $BackupFile -Encoding UTF8
-}
+$bakState | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $BackupFile -Encoding UTF8
 
 Write-Host ""
 Write-Host "Done! Changes are 100% reversible using '2-Restore Original Settings.bat'." -ForegroundColor Cyan
-if (-not $NoPause) { Read-Host "Press Enter to close" }
+if (-not $NoPause -and -not $SkipEndPause) { Read-Host "Press Enter to close" }
